@@ -1,0 +1,38 @@
+stages: [lint, test, frontend, dbt, image]
+
+python-lint:
+  image: python:3.11-slim
+  stage: lint
+  script:
+    - pip install --no-cache-dir '.[dev]'
+    - ruff check .
+
+python-test:
+  image: python:3.11-slim
+  stage: test
+  script:
+    - pip install --no-cache-dir '.[dev]'
+    - pytest --cov=libs --cov=services --cov-report=term-missing
+
+frontend-build:
+  image: node:22-alpine
+  stage: frontend
+  script:
+    - cd apps/web
+    - npm install
+    - npm run build
+
+dbt-parse:
+  image: python:3.11-slim
+  stage: dbt
+  script:
+    - pip install --no-cache-dir 'dbt-core==1.12.0' 'dbt-postgres==1.11.0'
+    - cd dbt/ais_analytics
+    - dbt parse --target postgres
+
+docker-build-api:
+  image: docker:28
+  stage: image
+  services: ["docker:28-dind"]
+  script:
+    - docker build -f services/api/Dockerfile -t ais-api:$CI_COMMIT_SHA .

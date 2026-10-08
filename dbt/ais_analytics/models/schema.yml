@@ -1,0 +1,39 @@
+version: 2
+
+models:
+  - name: silver_ais_positions
+    columns:
+      - name: event_id
+        tests: [not_null, unique]
+      - name: mmsi
+        tests: [not_null]
+
+  - name: stg_vessel_position_events
+    columns:
+      - name: event_id
+        tests: [not_null, unique]
+      - name: mmsi
+        tests: [not_null]
+      - name: latitude
+        tests: [not_null]
+      - name: longitude
+        tests: [not_null]
+      - name: zone_id
+        tests: []
+  - name: fct_zone_traffic
+    columns:
+      - name: observed_hour
+        tests: [not_null]
+      - name: zone_id
+        tests: [not_null]
+
+  - name: fct_vessel_position
+    columns:
+      - name: event_id
+        tests: [not_null, unique]
+      - name: mmsi
+        tests: [not_null]
+  - name: fct_traffic_hourly
+    columns:
+      - name: observed_hour
+        tests: [not_null, unique]

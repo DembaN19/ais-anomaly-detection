@@ -1,0 +1,8 @@
+version: 2
+
+sources:
+  - name: serving
+    schema: serving
+    tables:
+      - name: vessel_position_events
+      - name: vessel_current
