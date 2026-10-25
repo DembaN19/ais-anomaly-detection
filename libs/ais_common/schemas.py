@@ -31,6 +31,9 @@ class AISPosition(BaseModel):
     vessel_type: int | None = Field(default=None, ge=0, le=99)
     destination: str | None = Field(default=None, max_length=120)
     eta: datetime | None = None
+    # ITU-R M.1371 navigational status (0-14; 15 "undefined" is mapped to None).
+    navigational_status: int | None = Field(default=None, ge=0, le=14)
+    draught_m: float | None = Field(default=None, gt=0, le=25.5)
 
     @field_validator("observed_at", "ingested_at", "eta")
     @classmethod

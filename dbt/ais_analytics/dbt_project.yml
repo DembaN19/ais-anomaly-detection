@@ -16,6 +16,125 @@ models:
     staging:
       +materialized: view
     intermediate:
-      +materialized: ephemeral
+      # Shared by several marts and detectors: computed once per run.
+      +materialized: table
     marts:
       +materialized: table
+
+seeds:
+  ais_analytics:
+    mid_flags:
+      +column_types: {mid: integer, flag_country: varchar(80)}
+    flags_of_convenience:
+      +column_types: {flag_country: varchar(80)}
+    ports:
+      +column_types:
+        locode: varchar(5)
+        port_name: varchar(80)
+        country: varchar(80)
+        latitude: double precision
+        longitude: double precision
+        radius_km: double precision
+        is_sanctioned: boolean
+        is_risk: boolean
+    port_aliases:
+      +column_types: {alias: varchar(40), locode: varchar(5)}
+    sanctioned_vessels:
+      +column_types:
+        imo: bigint
+        mmsi: bigint
+        vessel_name: varchar(120)
+        list_name: varchar(80)
+        listed_on: date
+    fishing_authorizations:
+      +column_types:
+        mmsi: bigint
+        imo: bigint
+        valid_from: date
+        valid_to: date
+        authority: varchar(80)
+
+# Seuils et paramètres métier : KPI_metier.md §3.2 (valeurs initiales, à calibrer §5.1).
+vars:
+  # Prétraitement §3.1 : MID valides des navires (exclut stations de base, SAR, AtoN, balises).
+  mmsi_mid_min: 201
+  mmsi_mid_max: 775
+  # Incrémental : période recalculée à chaque run (doit couvrir la plus longue panne tolérée de
+  # la chaîne Airflow) et marge pour les messages committés en retard par hot-state.
+  incremental_reprocess_hours: 48
+  ingestion_lookback_minutes: 60
+  # Au-delà, deux positions successives ne forment plus un même épisode.
+  episode_max_gap_seconds: 3600
+  moving_sog_knots: 0.5
+
+  c01_sog_max: 0.5
+  c01_min_minutes: 30
+  c02_sog_max: 1.0
+  c02_min_minutes: 120
+  c03_sog_avg_max: 2.0
+  c03_min_minutes: 120
+  c03_min_distance_nm: 20
+  c04_cog_delta_deg: 30
+  c04_max_seconds: 60
+  c04_min_sog: 2
+  c05_sog_delta_knots: 5
+  c05_max_seconds: 60
+  c06_gap_hours: 6
+  c06_satellite_gap_hours: 12
+  c07_max_apparent_speed_knots: 30
+  # Évite de prendre le bruit GPS entre deux messages rapprochés pour un saut.
+  c07_min_distance_nm: 1
+  encounter_bucket_minutes: 10
+  c08_distance_m: 500
+  c08_sog_max: 2
+  c08_min_minutes: 30
+  c08_min_port_distance_km: 10
+  c09_sog_max: 1
+  c09_min_minutes: 120
+  c10_sog_min: 2
+  c10_sog_max: 5
+  c10_window_minutes: 20
+  c10_min_positions: 5
+  c10_mean_turn_deg: 15
+  c12_course_offset_deg: 90
+  c12_min_minutes: 120
+  c12_min_sog: 2
+  c13_identity_window_days: 365
+  c13_repeated_c07_min: 3
+  c14_draught_delta_m: 1
+  c14_draught_delta_pct: 10
+  c15_sog_max: 0.5
+  c15_min_minutes: 30
+
+  # Situation (S01–S07)
+  active_window_minutes: 30
+  daily_window_hours: 24
+  dashboard_window_minutes: 15
+  grid_cell_deg: 0.1
+
+  # KPI d'activité
+  p4_min_minutes_per_day: 60
+  d5_window_hours: 12
+  e2_distance_m: 1852
+  e2_min_minutes: 60
+  e5_min_minutes: 240
+  e7_reinforce_hours: 48
+  provenance_window_days: 30
+
+  # Zones métier : ids de config/geo/zones.geojson. Vides tant que le métier n'a pas tranché
+  # (KPI_metier.md vise la ZEE française, la plateforme la Corne de l'Afrique).
+  eez_zone_ids: []
+  fishing_regulated_zone_ids: []
+  rebound_zone_ids: []
+  risk_zone_ids: []
+  sensitive_zone_ids: []
+
+  # Scores §4.6 : score = coef_zone × coef_profil × Σ(w_i × s_i) / Σ(w_i)
+  score_window_days: 7
+  coef_zone_sensitive: 1.5
+  risk_level_orange: 0.3
+  risk_level_red: 0.6
+  risk_weights:
+    peche_inn: {KPI-P2: 0.25, KPI-P3: 0.2, KPI-P4: 0.2, KPI-P5: 0.2, KPI-P6: 0.15}
+    narcotrafic: {KPI-D1: 0.15, KPI-D2: 0.2, KPI-D3: 0.15, KPI-D5: 0.2, KPI-D6: 0.15, KPI-D7: 0.15}
+    sanctions: {KPI-E1: 0.25, KPI-E2: 0.2, KPI-E3: 0.2, KPI-E4: 0.15, KPI-E5: 0.1, KPI-E6: 0.05, KPI-E7: 0.05}

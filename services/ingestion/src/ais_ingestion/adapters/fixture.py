@@ -33,6 +33,8 @@ class FixtureAISProvider:
                     vessel_type=70,
                     destination=["DJIBOUTI", "ADEN", "BERBERA", "MOGADISHU"][index % 4],
                     eta=now + timedelta(hours=4 + index % 8),
+                    navigational_status=0,
+                    draught_m=8.0 + index % 5,
                 )
             self._step += 1
             await asyncio.sleep(self.interval_seconds)

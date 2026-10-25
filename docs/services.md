@@ -1,0 +1,302 @@
+# Services de la plateforme
+
+Rôle de chaque service de `docker-compose.yml`, ce qu'on doit y trouver quand tout fonctionne,
+et comment le vérifier. Toutes les commandes se lancent **depuis la racine du repo**, sinon
+`docker compose` répond `no configuration file provided`.
+
+## Vue d'ensemble
+
+```
+                     ┌──────────── bronze-writer ──► Parquet (/data/bronze)
+aisstream / fixture  │
+   └─► ingestion ─► Kafka ── hot-state ──► PostgreSQL (serving.*) ──► api ──► web (carte)
+                     │            └──────► Redis pub/sub ───────────► api /ws/ais
+                     └─ DLQ (messages en erreur)
+
+PostgreSQL (serving.*) ──► Airflow ──► dbt ──► PostgreSQL (analytics.*), features.*
+ingestion / hot-state / bronze-writer / api ──► Prometheus ──► Grafana
+```
+
+Il y a deux chemins distincts :
+
+- **Temps réel** (secondes) : ingestion → Kafka → hot-state → PostgreSQL / Redis → api → web.
+  C'est ce qu'affiche la carte.
+- **Batch** (toutes les 5 min ou toutes les heures) : Airflow lance dbt et des scripts qui
+  produisent des tables d'analyse. Aucune page du frontend ne les lit pour l'instant.
+
+| Service | Port hôte | Chemin |
+|---|---|---|
+| `ingestion` | — (métriques 9100 interne) | temps réel |
+| `kafka`, `kafka-init` | 9092 | temps réel |
+| `hot-state` | — (métriques 9101 interne) | temps réel |
+| `bronze-writer` | — (métriques 9102 interne) | stockage durable |
+| `postgres` | 5432 | temps réel + batch |
+| `redis` | 6379 | temps réel |
+| `api` | 8000 | temps réel |
+| `web` | 5173 | temps réel |
+| `minio` | 9000, 9001 | stockage (optionnel) |
+| `airflow-*` | 8080 | batch |
+| `prometheus` | 9090 | supervision |
+| `grafana` | 3000 | supervision |
+
+---
+
+## Chemin temps réel
+
+### `ingestion`
+
+**Rôle** : récupère les positions AIS et les publie dans Kafka au format canonique
+`AISPosition` (`libs/ais_common/schemas.py`).
+Code : `services/ingestion/src/ais_ingestion/`.
+
+**Source** : choisie par `AIS_PROVIDER` dans `.env` (voir [ADR-0005](adr/0005-source-ais.md)) :
+
+- `fixture` : 25 navires de démo autour de Djibouti, sans réseau ;
+- `aisstream` : flux réel aisstream.io (WebSocket, clé `AISSTREAM_API_KEY`), filtré sur la zone
+  `config/geo/horn_of_africa.geojson`.
+
+**Ce qu'on doit trouver** :
+
+- dans les logs : `ingestion_started` avec le bon `provider`, puis `aisstream_connected` si la
+  source est aisstream. L'ingestion n'écrit pas une ligne de log par message ;
+- dans les métriques : `ais_events_received_total{source="..."}` et `ais_events_published_total`
+  qui augmentent, `ais_events_invalid_total` qui reste à 0.
+
+```bash
+docker compose logs --tail=30 ingestion
+docker compose exec ingestion python -c "import urllib.request; print(urllib.request.urlopen('http://localhost:9100').read().decode())" | grep '^ais_events'
+# PowerShell : remplacer `| grep '^ais_events'` par `| Select-String "^ais_events"`
+```
+
+> Le compteur `ais_events_received_total{source=...}` n'apparaît qu'après le premier message
+> reçu. Avec aisstream, le débit sur la zone est faible : quelques positions par minute.
+
+### `kafka` et `kafka-init`
+
+**Rôle** : bus d'événements entre l'ingestion et les consommateurs. `kafka-init` crée les
+topics puis s'arrête : un statut `exited (0)` est normal.
+
+**Ce qu'on doit trouver** :
+
+| Topic | Partitions | Contenu |
+|---|---|---|
+| `ais.positions.v1` | 6 | positions valides publiées par l'ingestion, clé = MMSI |
+| `ais.positions.dlq.v1` | 3 | messages que `hot-state` n'a pas réussi à traiter (header `error`) |
+
+La rétention est de 72 h.
+
+```bash
+docker compose exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list
+docker compose exec kafka /opt/kafka/bin/kafka-console-consumer.sh \
+  --bootstrap-server localhost:9092 --topic ais.positions.v1 --from-beginning --max-messages 3
+# messages en erreur :
+docker compose exec kafka /opt/kafka/bin/kafka-console-consumer.sh \
+  --bootstrap-server localhost:9092 --topic ais.positions.dlq.v1 --from-beginning --max-messages 3 \
+  --property print.headers=true
+```
+
+### `hot-state`
+
+**Rôle** : consomme `ais.positions.v1` et pour chaque position :
+
+1. calcule la zone (`config/geo/zones.geojson`) ;
+2. insère l'événement dans `serving.vessel_position_events` et met à jour la dernière position
+   du navire dans `serving.vessel_current` ;
+3. publie la position sur Redis (canal `ais.positions`) pour le WebSocket.
+
+En cas d'erreur, le message part dans la DLQ et le traitement continue.
+Code : `services/stream_processor/src/ais_processor/consumer.py`.
+
+**Ce qu'on doit trouver** : des logs `Joined group 'ais-hot-state'` et aucun
+`hot_state_event_failed`.
+
+```bash
+docker compose logs --tail=30 hot-state
+```
+
+### `bronze-writer`
+
+**Rôle** : consomme le même topic avec son propre consumer group et archive les positions brutes
+en Parquet. C'est la couche **Bronze**, rejouable, indépendante de PostgreSQL. Il écrit par lots
+de 250 positions ou toutes les 5 s.
+Code : `services/stream_processor/src/ais_processor/bronze_writer.py`, `storage/`.
+
+**Ce qu'on doit trouver** : avec `STORAGE_BACKEND=local`, des fichiers
+`/data/bronze/year=YYYY/month=MM/day=DD/hour=HH/part-<uuid>.parquet` dans le volume
+`bronze_data`.
+
+```bash
+docker compose exec bronze-writer find /data/bronze -name '*.parquet' | head
+```
+
+### `postgres` (PostGIS)
+
+**Rôle** : base `ais`. Le schéma est créé au premier démarrage par
+`infra/postgres/migrations/001_initial.sql`.
+
+**Ce qu'on doit trouver** :
+
+| Schéma.table | Écrit par | Contenu |
+|---|---|---|
+| `serving.vessel_position_events` | hot-state | historique de toutes les positions |
+| `serving.vessel_current` | hot-state | dernière position par navire (MMSI), avec géométrie PostGIS |
+| `analytics.*` | dbt (via Airflow) | tables d'analyse, voir plus bas |
+| `features.vessel_recent_features` | Airflow `ais_ml_features` | features ML sur 15 min |
+
+```bash
+docker compose exec postgres psql -U ais -d ais -c "select count(*), max(observed_at) from serving.vessel_current;"
+docker compose exec postgres psql -U ais -d ais -c "\dt serving.*"
+```
+
+> La migration ne s'exécute qu'à la création du volume. Pour repartir de zéro :
+> `docker compose down -v` (efface toutes les données).
+
+### `redis`
+
+**Rôle** : diffusion temps réel (pub/sub). hot-state publie chaque position sur le canal
+`ais.positions`, et l'api la relaie aux navigateurs connectés au WebSocket. Rien n'est stocké.
+
+```bash
+docker compose exec redis redis-cli subscribe ais.positions   # Ctrl+C pour quitter
+```
+
+### `api`
+
+**Rôle** : API FastAPI lue par le frontend. Elle lit `serving.*` dans PostgreSQL et relaie
+Redis en WebSocket.
+Code : `services/api/src/ais_api/`. Documentation interactive : http://localhost:8000/docs.
+
+| Endpoint | Contenu |
+|---|---|
+| `GET /health/live`, `/health/ready` | vivant / base joignable |
+| `GET /api/v1/vessels/active?freshness_minutes=15` | navires vus dans les N dernières minutes |
+| `GET /api/v1/vessels/{mmsi}` et `/track?hours=24` | détail et trace d'un navire |
+| `GET /api/v1/kpis` | KPI temps réel (actifs, vitesse moyenne, fraîcheur…) |
+| `GET /api/v1/anomalies` | variations de vitesse ≥ 15 nœuds sur 30 min |
+| `WS /ws/ais` | positions en direct |
+| `GET /metrics` | métriques Prometheus |
+
+```bash
+curl "http://localhost:8000/api/v1/vessels/active?freshness_minutes=1440"
+# PowerShell : utiliser curl.exe
+```
+
+### `web`
+
+**Rôle** : frontend React + MapLibre servi par nginx sur http://localhost:5173. Au chargement, il
+affiche les navires vus dans les **15 dernières minutes**, puis met la carte à jour en direct
+via le WebSocket.
+Code : `apps/web/`.
+
+**À savoir** :
+
+- la carte s'ouvre sur le golfe d'Aden. Avec aisstream, beaucoup de positions arrivent du canal
+  de Suez, d'Israël ou du golfe Persique : il faut dézoomer ;
+- les URL de l'api sont figées au build (`VITE_API_URL`, `VITE_WS_URL`). Si la page est ouverte
+  depuis une autre machine que l'hôte Docker, il faut les changer et reconstruire `web`.
+
+---
+
+## Stockage objet (optionnel)
+
+### `minio`
+
+**Rôle** : stockage compatible S3 pour la couche Bronze en mode `STORAGE_BACKEND=s3` ou `minio`.
+Avec la configuration par défaut (`STORAGE_BACKEND=local`), **il n'est pas utilisé**. Console :
+http://localhost:9001 (identifiants dans `docker-compose.yml`, à changer hors local).
+
+---
+
+## Chemin batch
+
+### Airflow (`airflow-db`, `airflow-init`, `airflow-api`, `airflow-scheduler`, `airflow-dag-processor`)
+
+**Rôle** : planifie les traitements batch. Interface : http://localhost:8080, identifiants
+`AIRFLOW_ADMIN_USERNAME` / `AIRFLOW_ADMIN_PASSWORD` du `.env` (admin/admin par défaut).
+
+| Service | Rôle |
+|---|---|
+| `airflow-db` | base de métadonnées Airflow (séparée de `ais`) |
+| `airflow-init` | migre la base puis s'arrête (`exited (0)` normal) |
+| `airflow-api` | interface web + API d'exécution des tâches |
+| `airflow-scheduler` | déclenche les DAG et exécute les tâches (LocalExecutor) |
+| `airflow-dag-processor` | lit les fichiers `airflow/dags/`. Sans lui, aucun DAG n'apparaît (Airflow 3) |
+
+**DAG** (`airflow/dags/`). Ils sont **en pause à la création** et il faut les activer dans
+l'interface :
+
+| DAG | Fréquence | Action | Sortie |
+|---|---|---|---|
+| `ais_transformations` | 5 min | `dbt build` | tables `analytics.*` |
+| `ais_quality` | 5 min | `scripts/check_freshness.py` : dernière position < 120 s | tâche verte ou rouge |
+| `ais_ml_features` | 1 h | `scripts/build_features.py` | `features.vessel_recent_features` |
+
+> Avec aisstream, `ais_quality` échoue souvent : la source envoie peu de positions sur la zone.
+> C'est un faux positif.
+
+```bash
+docker compose logs --tail=40 airflow-scheduler airflow-dag-processor
+```
+
+### dbt (`dbt/ais_analytics/`)
+
+Ce n'est pas un service : dbt est installé dans l'image Airflow et lancé par
+`ais_transformations`. Il lit `serving.*` et écrit dans le schéma `analytics` les KPI de
+`KPI_metier.md`. Le détail KPI par KPI, la matérialisation (incrémentale ou reconstruction
+complète) et les règles d'exploitation sont dans
+[`docs/kpis/couverture-kpi-marts.md`](kpis/couverture-kpi-marts.md).
+
+| Table | Contenu |
+|---|---|
+| `silver_ais_positions`, `int_position_segments` | positions nettoyées, trajectoires reconstruites |
+| `fct_anomaly_events` | événements des critères C01–C15 |
+| `fct_kpi_events`, `mart_risk_scores` | KPI pêche INN / narcotrafic / sanctions et scores de risque |
+| `dim_vessel` | référentiel navires et profil de risque |
+| `mart_active_vessels`, `mart_speed_stats`, `fct_zone_traffic`, `mart_destinations`, `mart_eta`, `fct_port_calls`, `mart_feed_quality` | KPI de situation S01–S07 |
+| `mart_dashboard_kpis` | synthèse sur une ligne |
+
+Les tables incrémentales ne recalculent que les dernières 48 h (`incremental_reprocess_hours`).
+Après une panne plus longue ou un changement de seuils : `dbt build --full-refresh`.
+
+```bash
+# lancer dbt à la main
+docker compose exec airflow-scheduler bash -lc "cd /opt/ais/dbt/ais_analytics && dbt build --profiles-dir . --target postgres"
+# voir le résultat
+docker compose exec postgres psql -U ais -d ais -c "\dt analytics.*"
+```
+
+---
+
+## Supervision
+
+### `prometheus`
+
+**Rôle** : collecte les métriques toutes les 10 s (`infra/monitoring/prometheus.yml`) de `api`,
+`ingestion`, `hot-state` et `bronze-writer`. Sur http://localhost:9090, dans **Status → Targets**,
+les 4 cibles doivent être `UP`.
+
+Requêtes utiles : `rate(ais_events_received_total[5m])`, `ais_events_failed_total`,
+`ais_websocket_clients`, `histogram_quantile(0.95, rate(ais_ingestion_latency_seconds_bucket[5m]))`.
+
+### `grafana`
+
+**Rôle** : tableaux de bord sur http://localhost:3000 (admin/admin à la première connexion).
+**Aucune datasource ni aucun dashboard n'est provisionné pour l'instant** : il faut ajouter
+Prometheus à la main (URL `http://prometheus:9090`).
+
+---
+
+## Diagnostic rapide
+
+Suivre la chaîne dans l'ordre et s'arrêter à la première étape vide :
+
+1. métriques `ingestion` qui augmentent ;
+2. messages dans `ais.positions.v1` ;
+3. `hot-state` sans `hot_state_event_failed`, DLQ vide ;
+4. lignes dans `serving.vessel_current` ;
+5. réponse non vide de `/api/v1/vessels/active?freshness_minutes=1440` ;
+6. points sur la carte (dézoomer, recharger).
+
+Pour isoler la source, `AIS_PROVIDER=fixture` puis
+`docker compose up -d --force-recreate ingestion` : 25 navires doivent apparaître autour de
+Djibouti en quelques secondes.

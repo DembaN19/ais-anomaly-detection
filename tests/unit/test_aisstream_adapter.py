@@ -28,6 +28,7 @@ def _position(
         "Sog": 12.4,
         "Cog": 87.5,
         "TrueHeading": 88,
+        "NavigationalStatus": 0,
         **overrides,
     }
     return json.dumps(
@@ -58,6 +59,7 @@ def _static() -> str:
                     "Type": 70,
                     "Destination": "DJIBOUTI@@@",
                     "Eta": {"Month": 10, "Day": 26, "Hour": 6, "Minute": 30},
+                    "MaximumStaticDraught": 11.2,
                 }
             },
         }
@@ -113,6 +115,7 @@ def test_enriches_positions_with_cached_static_data() -> None:
     assert event.vessel_type == 70
     assert event.destination == "DJIBOUTI"
     assert event.eta == datetime(2026, 10, 26, 6, 30, tzinfo=UTC)
+    assert event.draught_m == 11.2
 
 
 def test_unavailable_speed_and_course_become_none() -> None:
@@ -178,3 +181,32 @@ def test_resolve_eta_rolls_over_to_next_year() -> None:
 
 def test_resolve_eta_returns_none_when_unset() -> None:
     assert resolve_eta({"Month": 0, "Day": 0, "Hour": 24, "Minute": 60}, datetime.now(UTC)) is None
+
+
+@pytest.mark.parametrize(
+    ("raw_status", "expected"),
+    [(0, 0), (5, 5), (7, 7), (15, None)],
+    ids=["under-way", "moored", "fishing", "undefined"],
+)
+def test_maps_navigational_status_with_undefined_as_none(
+    raw_status: int, expected: int | None
+) -> None:
+    # Given a position report with a navigational status
+    payload = _position(NavigationalStatus=raw_status)
+
+    # When handling it
+    event = _provider().handle(payload)
+
+    # Then the status is kept, 15 ("undefined") becoming None
+    assert event is not None
+    assert event.navigational_status == expected
+
+
+def test_class_b_report_has_no_navigational_status() -> None:
+    # Given a class B report, which carries no navigational status
+    payload = _position("StandardClassBPositionReport", NavigationalStatus=None)
+
+    # When handling it / Then the status is None
+    event = _provider().handle(payload)
+    assert event is not None
+    assert event.navigational_status is None

@@ -114,8 +114,8 @@ Existant : 🟡 `staging/stg_vessel_position_events.sql`, `sources.yml`.
 
 ### [ ] #18 — Marts trafic maritime
 Existant : 🟡 `fct_traffic_hourly`, `fct_zone_traffic`, `mart_dashboard_kpis`.
-- [ ] Trafic par zone, port, navire, destination, période
-- [ ] Tests dbt
+- [x] Trafic par zone, port, navire, destination, période
+- [x] Tests dbt
 
 ### [ ] #19 — Pipeline temps réel Spark
 Existant : 🟡 `services/spark_streaming/src/main.py` (référence, optionnel).
@@ -157,10 +157,10 @@ Existant : 🟡 `apps/web/src/components/Kpis.tsx`, `/api/v1/kpis`.
 
 ### [ ] #27 — Détection d'anomalies
 Existant : 🟡 `services/ml/src/ais_ml/anomaly.py` (règle vitesse) ; `/api/v1/anomalies` fait sa propre requête SQL.
-- [ ] Règles : arrêt prolongé, variation de vitesse, trajectoire inhabituelle, déviation
+- [x] Règles : arrêt prolongé, variation de vitesse, trajectoire inhabituelle, déviation (C01–C15 dans dbt)
 - [ ] Brancher `ais_ml` dans l'API / Airflow (supprimer la duplication)
 - [ ] Tests paramétrés par type d'anomalie
-- [ ] KPI anomalies alignés sur `KPI_metier.md`
+- [x] KPI anomalies alignés sur `KPI_metier.md` (cf. `docs/kpis/couverture-kpi-marts.md`)
 
 ### [ ] #26 — Prédiction ETA
 Existant : 🟡 `services/ml/src/ais_ml/eta.py` (baseline distance/vitesse).

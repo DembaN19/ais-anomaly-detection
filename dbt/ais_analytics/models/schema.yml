@@ -2,11 +2,16 @@ version: 2
 
 models:
   - name: silver_ais_positions
+    description: Positions nettoyées (KPI_metier.md §3.1) avec champs statiques extraits du payload.
     columns:
       - name: event_id
         tests: [not_null, unique]
       - name: mmsi
         tests: [not_null]
+      - name: mid
+        tests:
+          - not_null
+          - mid_in_vessel_range
 
   - name: stg_vessel_position_events
     columns:
@@ -18,8 +23,14 @@ models:
         tests: [not_null]
       - name: longitude
         tests: [not_null]
-      - name: zone_id
-        tests: []
+      - name: flag_country
+        tests: [not_null]
+
+  - name: int_position_segments
+    columns:
+      - name: event_id
+        tests: [not_null, unique]
+
   - name: fct_zone_traffic
     columns:
       - name: observed_hour
@@ -33,9 +44,184 @@ models:
         tests: [not_null, unique]
       - name: mmsi
         tests: [not_null]
+
   - name: fct_traffic_hourly
     # Grain = (observed_hour, zone_id): uniqueness checked by
     # tests/assert_traffic_hourly_unique_hour_zone.sql.
     columns:
       - name: observed_hour
         tests: [not_null]
+
+  - name: dim_vessel
+    description: Référentiel navires et profil de risque statique (KPI-E8).
+    columns:
+      - name: mmsi
+        tests: [not_null, unique]
+      - name: destination_status
+        tests:
+          - accepted_values:
+              arguments:
+                values: ['reconnue', 'non_reconnue', 'vide']
+
+  - name: fct_anomaly_events
+    description: Événements des critères communs C01–C15 (C11 non calculé).
+    columns:
+      - name: anomaly_id
+        tests: [not_null, unique]
+      - name: criterion_id
+        tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ['C01', 'C02', 'C03', 'C04', 'C05', 'C06', 'C07', 'C08', 'C09', 'C10',
+                         'C12', 'C13', 'C14', 'C15']
+      - name: mmsi
+        tests: [not_null]
+
+  - name: fct_kpi_events
+    description: Événements des KPI d'anomalie par activité (P, D, E).
+    columns:
+      - name: kpi_event_id
+        tests: [not_null, unique]
+      - name: activity
+        tests:
+          - accepted_values:
+              arguments:
+                values: ['peche_inn', 'narcotrafic', 'sanctions']
+      - name: mmsi
+        tests: [not_null]
+
+  - name: mart_risk_scores
+    description: Scores P7 / D8 / E9 par navire (KPI_metier.md §4.6).
+    columns:
+      - name: risk_level
+        tests:
+          - accepted_values:
+              arguments:
+                values: ['vert', 'orange', 'rouge']
+
+  - name: fct_port_calls
+    columns:
+      - name: port_call_id
+        tests: [not_null, unique]
+      - name: port_locode
+        tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('ports')
+                field: locode
+
+  - name: mart_active_vessels
+    columns:
+      - name: window_label
+        tests:
+          - accepted_values:
+              arguments:
+                values: ['30min', '24h']
+
+  - name: mart_eta
+    columns:
+      - name: mmsi
+        tests: [unique]
+      - name: eta_status
+        tests:
+          - accepted_values:
+              arguments:
+                values: ['manquante', 'expiree', 'valide']
+
+  - name: mart_dashboard_kpis
+    tests:
+      - single_row
+
+seeds:
+  - name: ports
+    columns:
+      - name: locode
+        tests: [not_null, unique]
+  - name: mid_flags
+    columns:
+      - name: mid
+        tests: [not_null, unique]
+  - name: port_aliases
+    columns:
+      - name: alias
+        tests: [not_null, unique]
+      - name: locode
+        tests:
+          - relationships:
+              arguments:
+                to: ref('ports')
+                field: locode
+
+unit_tests:
+  - name: c05_flags_speed_jump_within_one_minute_only
+    model: c05_speed_changes
+    overrides:
+      macros:
+        is_incremental: false
+    given:
+      - input: ref('int_position_segments')
+        rows:
+          - {mmsi: 470000004, observed_at: '2026-10-25 10:00:30+00', prev_observed_at: '2026-10-25 10:00:00+00', dt_seconds: 30, prev_sog_knots: 10, sog_knots: 18, delta_sog_knots: 8}
+          - {mmsi: 470000005, observed_at: '2026-10-25 10:05:00+00', prev_observed_at: '2026-10-25 10:00:00+00', dt_seconds: 300, prev_sog_knots: 10, sog_knots: 18, delta_sog_knots: 8}
+          - {mmsi: 470000006, observed_at: '2026-10-25 10:00:30+00', prev_observed_at: '2026-10-25 10:00:00+00', dt_seconds: 30, prev_sog_knots: 10, sog_knots: 12, delta_sog_knots: 2}
+    expect:
+      rows:
+        - {mmsi: 470000004, delta_sog_knots: 8}
+
+  - name: c04_ignores_course_changes_at_low_speed
+    model: c04_course_changes
+    overrides:
+      macros:
+        is_incremental: false
+    given:
+      - input: ref('int_position_segments')
+        rows:
+          - {mmsi: 1, dt_seconds: 30, sog_knots: 10, prev_sog_knots: 10, delta_cog_deg: 45}
+          - {mmsi: 2, dt_seconds: 30, sog_knots: 1, prev_sog_knots: 1, delta_cog_deg: 90}
+          - {mmsi: 3, dt_seconds: 30, sog_knots: 10, prev_sog_knots: 10, delta_cog_deg: 20}
+    expect:
+      rows:
+        - {mmsi: 1}
+
+  - name: c06_reports_last_known_position_of_long_silences
+    model: c06_ais_gaps
+    overrides:
+      macros:
+        is_incremental: false
+    given:
+      - input: ref('int_position_segments')
+        rows:
+          - {mmsi: 538000005, dt_seconds: 28800, prev_latitude: 12.3, prev_longitude: 47.0, prev_zone_id: gulf-of-aden, latitude: 12.3, longitude: 48.6}
+          - {mmsi: 538000007, dt_seconds: 3600, prev_latitude: 12.0, prev_longitude: 45.0, latitude: 12.0, longitude: 45.1}
+    expect:
+      rows:
+        - {mmsi: 538000005, gap_hours: 8, latitude: 12.3, longitude: 47.0, zone_id: gulf-of-aden}
+
+  - name: destinations_are_normalized_to_locode
+    model: int_destinations
+    given:
+      - input: ref('int_declared_destinations')
+        rows:
+          - {destination: 'EG PSD>PORT SAID'}
+          - {destination: 'djibouti'}
+          - {destination: 'SAJED'}
+          - {destination: 'NOWHERE'}
+          - {destination: '@@@'}
+      - input: ref('port_aliases')
+        rows:
+          - {alias: PORTSAID, locode: EGPSD}
+          - {alias: DJIBOUTI, locode: DJJIB}
+      - input: ref('ports')
+        rows:
+          - {locode: EGPSD, port_name: Port Said}
+          - {locode: DJJIB, port_name: Djibouti}
+          - {locode: SAJED, port_name: Jeddah}
+    expect:
+      rows:
+        - {destination: 'EG PSD>PORT SAID', destination_locode: EGPSD, destination_status: reconnue}
+        - {destination: 'djibouti', destination_locode: DJJIB, destination_status: reconnue}
+        - {destination: 'SAJED', destination_locode: SAJED, destination_status: reconnue}
+        - {destination: 'NOWHERE', destination_locode: null, destination_status: non_reconnue}
+        - {destination: '@@@', destination_locode: null, destination_status: vide}
