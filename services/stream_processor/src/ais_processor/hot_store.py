@@ -46,7 +46,8 @@ class HotStore:
 
     async def upsert(self, event: AISPosition, zone_id: str | None = None) -> None:
         async with self.engine.begin() as conn:
-            params = event.model_dump(mode="json")
+            # Native types: asyncpg rejects ISO strings for timestamptz columns.
+            params = event.model_dump()
             params["zone_id"] = zone_id
             params["payload"] = event.model_dump_json()
             await conn.execute(UPSERT_SQL, params)
