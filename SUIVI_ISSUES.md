@@ -33,8 +33,8 @@ Source : issues GitLab ouvertes au 2026-10-25 (#3 → #36). #1 et #2 sont fermé
 
 ### [ ] #3 — Étudier les sources AIS
 Existant : 🟡 seul l'adaptateur `fixture` existe (`services/ingestion/src/ais_ingestion/adapters/`).
-- [ ] Comparatif des sources (AISHub, aisstream.io, MarineTraffic, Spire, etc.) : coût, fréquence, couverture Corne de l'Afrique, CGU
-- [ ] Choix argumenté documenté (ADR `docs/adr/0005-source-ais.md`)
+- [x] Comparatif des sources (AISHub, aisstream.io, MarineTraffic, Spire, etc.) : coût, fréquence, couverture Corne de l'Afrique, CGU
+- [x] Choix argumenté documenté (ADR `docs/adr/0005-source-ais.md`)
 
 ### [ ] #4 — Définir la zone géographique
 Existant : 🟡 `config/geo/horn_of_africa.geojson`, `config/geo/zones.geojson`.
