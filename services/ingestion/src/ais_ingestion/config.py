@@ -1,3 +1,6 @@
+from typing import Literal
+
+from pydantic import SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -10,5 +13,8 @@ class Settings(BaseSettings):
     fixture_interval_seconds: float = 1.0
     fixture_vessels: int = 25
     geojson_path: str = "./config/geo/horn_of_africa.geojson"
+    ais_provider: Literal["fixture", "aisstream"] = "fixture"
+    aisstream_api_key: SecretStr | None = None
+    aisstream_url: str = "wss://stream.aisstream.io/v0/stream"
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
