@@ -1,9 +1,16 @@
 import asyncio
+
 import structlog
-from datetime import timezone
 from prometheus_client import start_http_server
 
-from libs.ais_common.observability import EVENTS_INVALID, EVENTS_PUBLISHED, EVENTS_RECEIVED, INGESTION_LATENCY, configure_logging
+from libs.ais_common.observability import (
+    EVENTS_INVALID,
+    EVENTS_PUBLISHED,
+    EVENTS_RECEIVED,
+    INGESTION_LATENCY,
+    configure_logging,
+)
+
 from .adapters.fixture import FixtureAISProvider
 from .adapters.kafka import KafkaPublisher
 from .config import Settings
@@ -24,7 +31,9 @@ async def run() -> None:
             try:
                 EVENTS_RECEIVED.labels(source=event.source).inc()
                 if event.observed_at.tzinfo is not None:
-                    INGESTION_LATENCY.observe(max(0, (event.ingested_at - event.observed_at).total_seconds()))
+                    INGESTION_LATENCY.observe(
+                        max(0, (event.ingested_at - event.observed_at).total_seconds())
+                    )
                 await publisher.publish(event)
                 EVENTS_PUBLISHED.inc()
             except Exception:

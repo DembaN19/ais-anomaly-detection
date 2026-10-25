@@ -3,20 +3,24 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 
 from libs.ais_common.schemas import AISPosition
 
-
 UPSERT_SQL = text("""
 INSERT INTO serving.vessel_position_events
-(event_id, mmsi, observed_at, ingested_at, latitude, longitude, sog_knots, cog_deg, heading_deg, source, payload, zone_id)
+(event_id, mmsi, observed_at, ingested_at, latitude, longitude, sog_knots, cog_deg,
+ heading_deg, source, payload, zone_id)
 VALUES
-(:event_id, :mmsi, :observed_at, :ingested_at, :latitude, :longitude, :sog_knots, :cog_deg, :heading_deg, :source, CAST(:payload AS jsonb), :zone_id)
+(:event_id, :mmsi, :observed_at, :ingested_at, :latitude, :longitude, :sog_knots, :cog_deg,
+ :heading_deg, :source, CAST(:payload AS jsonb), :zone_id)
 ON CONFLICT (event_id) DO NOTHING
 """)
 
 CURRENT_SQL = text("""
 INSERT INTO serving.vessel_current
-(mmsi, imo, vessel_name, latitude, longitude, sog_knots, cog_deg, heading_deg, vessel_type, destination, eta, observed_at, updated_at, position, zone_id)
+(mmsi, imo, vessel_name, latitude, longitude, sog_knots, cog_deg, heading_deg, vessel_type,
+ destination, eta, observed_at, updated_at, position, zone_id)
 VALUES
-(:mmsi, :imo, :vessel_name, :latitude, :longitude, :sog_knots, :cog_deg, :heading_deg, :vessel_type, :destination, :eta, :observed_at, now(), ST_SetSRID(ST_MakePoint(:longitude, :latitude), 4326), :zone_id)
+(:mmsi, :imo, :vessel_name, :latitude, :longitude, :sog_knots, :cog_deg, :heading_deg,
+ :vessel_type, :destination, :eta, :observed_at, now(),
+ ST_SetSRID(ST_MakePoint(:longitude, :latitude), 4326), :zone_id)
 ON CONFLICT (mmsi) DO UPDATE SET
     imo = EXCLUDED.imo,
     vessel_name = EXCLUDED.vessel_name,

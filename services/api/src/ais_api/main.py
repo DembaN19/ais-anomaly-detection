@@ -1,5 +1,4 @@
 from contextlib import asynccontextmanager
-from uuid import UUID
 
 from fastapi import Depends, FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
@@ -7,12 +6,15 @@ from prometheus_client import make_asgi_app
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from libs.ais_common.schemas import KPIResponse
+
 from .config import Settings
 from .repositories import fetch_active, fetch_detail, fetch_kpis, fetch_track
 from .ws_manager import WebSocketHub
 
 settings = Settings()
-engine = create_async_engine(settings.database_url, pool_pre_ping=True, pool_size=10, max_overflow=20)
+engine = create_async_engine(
+    settings.database_url, pool_pre_ping=True, pool_size=10, max_overflow=20
+)
 session_factory = async_sessionmaker(engine, expire_on_commit=False)
 hub = WebSocketHub(settings.redis_url, settings.redis_channel)
 
@@ -89,10 +91,14 @@ async def kpis(session: AsyncSession = Depends(get_session)):
     row = await fetch_kpis(session)
     return {
         "active_vessels": int(row.get("active_vessels") or 0),
-        "average_speed_knots": float(row["average_speed_knots"]) if row.get("average_speed_knots") is not None else None,
+        "average_speed_knots": float(row["average_speed_knots"])
+        if row.get("average_speed_knots") is not None
+        else None,
         "vessels_with_destination": int(row.get("vessels_with_destination") or 0),
         "stale_vessels": int(row.get("stale_vessels") or 0),
-        "freshness_seconds": float(row["freshness_seconds"]) if row.get("freshness_seconds") is not None else None,
+        "freshness_seconds": float(row["freshness_seconds"])
+        if row.get("freshness_seconds") is not None
+        else None,
     }
 
 
@@ -100,6 +106,7 @@ async def kpis(session: AsyncSession = Depends(get_session)):
 async def anomalies(session: AsyncSession = Depends(get_session)):
     # Baseline opérationnel : changements de vitesse très importants sur les dernières positions.
     from sqlalchemy import text
+
     query = text("""
         with ordered as (
           select mmsi, observed_at, sog_knots,

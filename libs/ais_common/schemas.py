@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Literal
 from uuid import UUID, uuid4
 
@@ -16,7 +16,7 @@ class AISPosition(BaseModel):
     event_id: UUID = Field(default_factory=uuid4)
     source: str = Field(min_length=1, max_length=80)
     observed_at: datetime
-    ingested_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    ingested_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
 
     mmsi: int = Field(ge=100_000_000, le=999_999_999)
     imo: int | None = Field(default=None, ge=1)
@@ -38,8 +38,8 @@ class AISPosition(BaseModel):
         if value is None:
             return None
         if value.tzinfo is None:
-            return value.replace(tzinfo=timezone.utc)
-        return value.astimezone(timezone.utc)
+            return value.replace(tzinfo=UTC)
+        return value.astimezone(UTC)
 
 
 class VesselCurrent(AISPosition):

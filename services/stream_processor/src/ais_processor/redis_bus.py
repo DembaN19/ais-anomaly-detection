@@ -1,4 +1,3 @@
-import json
 from redis.asyncio import Redis
 
 from libs.ais_common.schemas import AISPosition
