@@ -9,6 +9,12 @@ export async function getActiveVessels(): Promise<Vessel[]> {
   return (await response.json()).items as Vessel[];
 }
 
+export async function getVessel(mmsi: number): Promise<Vessel> {
+  const response = await fetch(`${API_URL}/api/v1/vessels/${mmsi}`);
+  if (!response.ok) throw new Error(`Vessel API ${response.status}`);
+  return (await response.json()) as Vessel;
+}
+
 export async function getKpis(): Promise<KPI> {
   const response = await fetch(`${API_URL}/api/v1/kpis`);
   if (!response.ok) throw new Error(`KPI API ${response.status}`);

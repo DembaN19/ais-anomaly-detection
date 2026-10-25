@@ -9,6 +9,7 @@ export function AISMap({ vessels }: { vessels: Vessel[] }) {
   const mapRef = useRef<maplibregl.Map | null>(null);
   const markers = useRef<Map<number, Marker>>(new Map());
   const select = useAISStore(s => s.select);
+  const selectedMmsi = useAISStore(s => s.selectedMmsi);
 
   useEffect(() => {
     if (!ref.current || mapRef.current) return;
@@ -46,6 +47,14 @@ export function AISMap({ vessels }: { vessels: Vessel[] }) {
       if (!seen.has(mmsi)) { marker.remove(); markers.current.delete(mmsi); }
     }
   }, [vessels, select]);
+
+  // Center on the selected vessel (e.g. picked from the analytics dashboard).
+  useEffect(() => {
+    const vessel = vessels.find(v => v.mmsi === selectedMmsi);
+    if (!mapRef.current || !vessel) return;
+    mapRef.current.flyTo({ center: [vessel.longitude, vessel.latitude], zoom: Math.max(mapRef.current.getZoom(), 7) });
+    // Only when the selection changes, not on every position update of the vessel.
+  }, [selectedMmsi]);
 
   return <div className="map" ref={ref} />;
 }
