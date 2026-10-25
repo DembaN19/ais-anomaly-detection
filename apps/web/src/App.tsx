@@ -1,4 +1,5 @@
 import { useEffect } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import { getActiveVessels, getKpis, connectAIS } from './api';
 import { useAISStore } from './store';
 import { AISMap } from './components/Map';
@@ -6,7 +7,8 @@ import { Kpis } from './components/Kpis';
 import { VesselPanel } from './components/VesselPanel';
 
 export default function App() {
-  const vessels = useAISStore(s => Object.values(s.vessels));
+  // useShallow: Object.values returns a new array each call, which loops forever in zustand 5.
+  const vessels = useAISStore(useShallow(s => Object.values(s.vessels)));
   const kpis = useAISStore(s => s.kpis);
   const setInitial = useAISStore(s => s.setInitial);
   const setKpis = useAISStore(s => s.setKpis);
