@@ -13,7 +13,8 @@ Source : issues GitLab ouvertes au 2026-10-25 (#3 → #36). #1 et #2 sont fermé
 
 1. Branche `<iid>-<slug>` depuis `main` à jour (ex. `27-detection-anomalies`).
 2. Test qui échoue d'abord (bug fix) / tests du comportement ajouté.
-3. Vérifier **tous** les jobs CI en local avant push :
+3. Vérifier **tous** les jobs CI en local avant push (env Python : `uv sync --extra dev -p 3.11`,
+   puis préfixer par `uv run` ; toute dépendance via `uv add`, `uv.lock` commité) :
    `ruff check . && ruff format --check .` · `pytest` · `cd apps/web && npm run build` ·
    `cd dbt/ais_analytics && dbt parse --profiles-dir . --target postgres` · build Docker.
 4. Commit conventionnel en français, `(#iid)` dans le titre, MR avec `Closes #iid`.
@@ -21,9 +22,8 @@ Source : issues GitLab ouvertes au 2026-10-25 (#3 → #36). #1 et #2 sont fermé
 
 ## En cours
 
-- [ ] MR `fix/ci-ruff-lint` (lint ruff + types Vite) → à merger dans `main`.
-- [ ] 🔴 `sqlalchemy[asyncio]` manquant : l'API, le hot-state et les scripts plantent au démarrage
-      (SQLAlchemy 2.1 n'installe plus `greenlet`). En attente de validation pour modifier `pyproject.toml`.
+- [x] MR lint ruff + types Vite mergée dans `main` (acc9f31).
+- [ ] MR `fix/ci-ruff-lint` (retrait `.env.example`, suivi, `sqlalchemy[asyncio]`, `uv.lock`) → à merger.
 
 **Prochaine issue :** _à choisir_
 
@@ -125,8 +125,8 @@ Existant : 🟡 `services/spark_streaming/src/main.py` (référence, optionnel).
 ## Phase 5 — API & frontend
 
 ### [ ] #20 — API backend FastAPI
-Existant : 🟡 `services/api/` (navires actifs, détail, track, KPI, anomalies). 🔴 voir greenlet.
-- [ ] Corriger le démarrage (dépendance `sqlalchemy[asyncio]`)
+Existant : 🟡 `services/api/` (navires actifs, détail, track, KPI, anomalies).
+- [x] Corriger le démarrage (dépendance `sqlalchemy[asyncio]`)
 - [ ] Tests API avec `httpx.AsyncClient` (repositories mockés)
 
 ### [ ] #21 — WebSocket temps réel
@@ -215,3 +215,4 @@ Existant : ⬜ `scripts/smoke_test.py` est cité dans `docs/issues/issue-mapping
 |---|---|---|---|
 | 2026-10-25 | CI | `fix/ci-ruff-lint` | Lint ruff corrigé + `vite-env.d.ts` ; tous les jobs verts en local |
 | 2026-10-25 | #34 | `fix/ci-ruff-lint` | `.env.example` retiré du repo ; README adapté |
+| 2026-10-25 | #20 | `fix/ci-ruff-lint` | `sqlalchemy[asyncio]` (greenlet) + test d'import des services + `uv.lock` |
