@@ -1,0 +1,27 @@
+locode,port_name,country,latitude,longitude,radius_km,is_sanctioned,is_risk
+DJJIB,Djibouti / Doraleh,Djibouti,11.600,43.110,8,false,false
+SOBBO,Berbera,Somalia,10.440,45.010,5,false,false
+SOBSA,Bosaso,Somalia,11.290,49.190,5,false,false
+YEADE,Aden,Yemen,12.790,44.980,8,false,false
+YEMKX,Al Mukalla,Yemen,14.520,49.140,5,false,false
+YEHOD,Al Hudaydah,Yemen,14.830,42.930,6,false,false
+YEMOK,Mokha,Yemen,13.320,43.240,4,false,false
+ERASA,Assab,Eritrea,13.010,42.740,5,false,false
+ERMSW,Massawa,Eritrea,15.610,39.470,5,false,false
+SDPZU,Port Sudan,Sudan,19.610,37.230,6,false,false
+SAJED,Jeddah,Saudi Arabia,21.470,39.170,8,false,false
+SAYNB,Yanbu,Saudi Arabia,24.080,38.060,6,false,false
+SAGIZ,Jazan,Saudi Arabia,16.890,42.550,5,false,false
+EGSUZ,Suez,Egypt,29.960,32.550,6,false,false
+EGSOK,Ain Sokhna,Egypt,29.620,32.350,5,false,false
+EGPSD,Port Said,Egypt,31.260,32.310,6,false,false
+JOAQJ,Aqaba,Jordan,29.520,35.000,4,false,false
+ILETH,Eilat,Israel,29.550,34.950,3,false,false
+ILASH,Ashdod,Israel,31.820,34.640,5,false,false
+OMSLL,Salalah,Oman,16.940,54.000,6,false,false
+OMDQM,Duqm,Oman,19.670,57.710,6,false,false
+OMSOH,Sohar,Oman,24.530,56.630,6,false,false
+AEJEA,Jebel Ali,United Arab Emirates,25.010,55.060,8,false,false
+AEFJR,Fujairah,United Arab Emirates,25.170,56.360,8,false,false
+IRBND,Bandar Abbas,Iran,27.130,56.200,6,false,false
+SADMM,Dammam,Saudi Arabia,26.500,50.200,6,false,false
