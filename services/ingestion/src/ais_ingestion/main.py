@@ -11,11 +11,36 @@ from libs.ais_common.observability import (
     configure_logging,
 )
 
+from .adapters.aisstream import AISStreamProvider, bounding_box_from_geojson
 from .adapters.fixture import FixtureAISProvider
 from .adapters.kafka import KafkaPublisher
 from .config import Settings
+from .ports import AISProvider
 
 logger = structlog.get_logger()
+
+
+def build_provider(settings: Settings) -> AISProvider:
+    """Pick the AIS source from ``AIS_PROVIDER``.
+
+    Args:
+        settings: Ingestion settings.
+
+    Returns:
+        The configured provider.
+
+    Raises:
+        RuntimeError: aisstream is selected without an API key.
+    """
+    if settings.ais_provider == "aisstream":
+        if settings.aisstream_api_key is None:
+            raise RuntimeError("AISSTREAM_API_KEY is required when AIS_PROVIDER=aisstream")
+        return AISStreamProvider(
+            api_key=settings.aisstream_api_key.get_secret_value(),
+            bounding_boxes=[bounding_box_from_geojson(settings.geojson_path)],
+            url=settings.aisstream_url,
+        )
+    return FixtureAISProvider(settings.fixture_vessels, settings.fixture_interval_seconds)
 
 
 async def run() -> None:
@@ -23,7 +48,8 @@ async def run() -> None:
     settings = Settings()
     start_http_server(9100)
 
-    provider = FixtureAISProvider(settings.fixture_vessels, settings.fixture_interval_seconds)
+    provider = build_provider(settings)
+    logger.info("ingestion_started", provider=settings.ais_provider)
     publisher = KafkaPublisher(settings.kafka_bootstrap_servers, settings.kafka_topic)
     await publisher.start()
     try:

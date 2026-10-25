@@ -43,9 +43,9 @@ Existant : 🟡 `config/geo/horn_of_africa.geojson`, `config/geo/zones.geojson`.
 
 ### [ ] #5 — POC récupération AIS
 Dépend de : #3.
-- [ ] Client pour la source retenue (nouvel adaptateur derrière `AISProvider`)
+- [x] Client pour la source retenue (nouvel adaptateur derrière `AISProvider`)
 - [ ] Sauvegarde d'un échantillon JSON (hors git si volumineux)
-- [ ] Test unitaire du parsing (mock HTTP/WebSocket)
+- [x] Test unitaire du parsing (mock HTTP/WebSocket)
 
 ### [ ] #6 — Concevoir le schéma AIS
 Existant : 🟡 `libs/ais_common/schemas.py` (`AISPosition`), `tests/unit/test_schema.py`.
