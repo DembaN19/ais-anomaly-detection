@@ -123,9 +123,9 @@ Ces versions sont volontairement explicites pour rendre les builds reproductible
 
 ### 1. Configuration
 
-```bash
-cp .env.example .env
-```
+Créer un fichier `.env` à la racine (ignoré par Git, jamais commité) avec les variables
+attendues par `docker-compose.yml` et les `config.py` des services (Kafka, PostgreSQL, Redis,
+stockage, API, Airflow).
 
 ### 2. Démarrer la plateforme
 
