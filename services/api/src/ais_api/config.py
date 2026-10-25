@@ -1,3 +1,4 @@
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -6,6 +7,8 @@ class Settings(BaseSettings):
     redis_url: str = "redis://localhost:6379/0"
     redis_channel: str = "ais.positions"
     cors_origins: str = "http://localhost:5173"
+    # Schema built by dbt; interpolated in SQL, hence the identifier pattern.
+    analytics_schema: str = Field(default="analytics", pattern=r"^[a-z_][a-z0-9_]*$")
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 

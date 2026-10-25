@@ -7,6 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 
 from libs.ais_common.schemas import KPIResponse
 
+from .analytics import ANOMALIES_SQL, build_router, fetch_analytics
 from .config import Settings
 from .repositories import fetch_active, fetch_detail, fetch_kpis, fetch_track
 from .ws_manager import WebSocketHub
@@ -41,6 +42,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 app.mount("/metrics", make_asgi_app())
+app.include_router(build_router(get_session, settings.analytics_schema))
 
 
 @app.get("/health/live")
@@ -103,24 +105,20 @@ async def kpis(session: AsyncSession = Depends(get_session)):
 
 
 @app.get("/api/v1/anomalies")
-async def anomalies(session: AsyncSession = Depends(get_session)):
-    # Baseline opérationnel : changements de vitesse très importants sur les dernières positions.
-    from sqlalchemy import text
-
-    query = text("""
-        with ordered as (
-          select mmsi, observed_at, sog_knots,
-                 lag(sog_knots) over(partition by mmsi order by observed_at) as previous_sog
-          from serving.vessel_position_events
-          where observed_at >= now() - interval '30 minutes'
-        )
-        select mmsi, observed_at, sog_knots, previous_sog
-        from ordered
-        where previous_sog is not null and abs(sog_knots - previous_sog) >= 15
-        order by observed_at desc limit 200
-    """)
-    result = await session.execute(query)
-    return {"items": [dict(row._mapping) for row in result]}
+async def anomalies(
+    hours: int = Query(24, ge=1, le=24 * 90),
+    limit: int = Query(200, ge=1, le=2000),
+    session: AsyncSession = Depends(get_session),
+):
+    # Same events as /api/v1/analytics/anomalies: the C01–C15 detectors computed by dbt
+    # (previously a separate speed-jump query on serving, which duplicated C05).
+    items = await fetch_analytics(
+        session,
+        settings.analytics_schema,
+        ANOMALIES_SQL,
+        {"hours": hours, "criterion": None, "mmsi": None, "limit": limit},
+    )
+    return {"items": items}
 
 
 @app.websocket("/ws/ais")
