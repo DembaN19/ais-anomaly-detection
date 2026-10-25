@@ -34,6 +34,8 @@ models:
       - name: mmsi
         tests: [not_null]
   - name: fct_traffic_hourly
+    # Grain = (observed_hour, zone_id): uniqueness checked by
+    # tests/assert_traffic_hourly_unique_hour_zone.sql.
     columns:
       - name: observed_hour
-        tests: [not_null, unique]
+        tests: [not_null]

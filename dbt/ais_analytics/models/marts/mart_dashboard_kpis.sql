@@ -12,3 +12,4 @@ select
     extract(epoch from (current_timestamp - latest.max_observed_at)) as freshness_seconds
 from {{ ref('fct_vessel_position') }} p
 cross join latest
+group by latest.max_observed_at
