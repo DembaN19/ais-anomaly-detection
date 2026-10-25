@@ -8,7 +8,6 @@ import pyarrow.parquet as pq
 from pyarrow import fs
 
 from libs.ais_common.schemas import AISPosition
-from storage.local_parquet import LocalParquetStore
 
 
 class S3ParquetStore:
@@ -28,7 +27,10 @@ class S3ParquetStore:
             return
         event = events[0]
         dt = event.observed_at
-        path = f"{self.bucket}/{self.prefix}/year={dt:%Y}/month={dt:%m}/day={dt:%d}/hour={dt:%H}/part-{event.event_id}.parquet"
+        path = (
+            f"{self.bucket}/{self.prefix}/year={dt:%Y}/month={dt:%m}/day={dt:%d}/hour={dt:%H}"
+            f"/part-{event.event_id}.parquet"
+        )
         table = pa.Table.from_pylist([e.model_dump(mode="python") for e in events])
         with self.fs.open_output_stream(path) as sink:
             pq.write_table(table, sink, compression="zstd")

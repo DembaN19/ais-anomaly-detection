@@ -7,5 +7,4 @@ from libs.ais_common.schemas import AISPosition
 
 
 class DurableStore(Protocol):
-    async def append_batch(self, events: Sequence[AISPosition]) -> None:
-        ...
+    async def append_batch(self, events: Sequence[AISPosition]) -> None: ...

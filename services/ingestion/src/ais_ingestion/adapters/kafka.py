@@ -1,4 +1,5 @@
 import json
+
 from aiokafka import AIOKafkaProducer
 
 from libs.ais_common.schemas import AISPosition

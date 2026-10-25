@@ -1,11 +1,15 @@
-from datetime import datetime, timezone
+from datetime import UTC, datetime
+
 import pytest
 from pydantic import ValidationError
+
 from libs.ais_common.schemas import AISPosition
 
 
 def event(**kwargs):
-    payload = dict(source="test", observed_at=datetime.now(timezone.utc), mmsi=636123456, latitude=11.5, longitude=43.2)
+    payload = dict(
+        source="test", observed_at=datetime.now(UTC), mmsi=636123456, latitude=11.5, longitude=43.2
+    )
     payload.update(kwargs)
     return AISPosition(**payload)
 

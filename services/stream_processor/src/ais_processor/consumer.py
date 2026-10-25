@@ -2,14 +2,15 @@ from __future__ import annotations
 
 import asyncio
 import json
-import structlog
 
+import structlog
 from aiokafka import AIOKafkaConsumer, AIOKafkaProducer
-from sqlalchemy.ext.asyncio import create_async_engine
 from prometheus_client import start_http_server
+from sqlalchemy.ext.asyncio import create_async_engine
 
 from libs.ais_common.observability import DB_UPSERTS, EVENTS_FAILED, configure_logging
 from libs.ais_common.schemas import AISPosition
+
 from .config import Settings
 from .hot_store import HotStore
 from .redis_bus import RedisBus
@@ -25,7 +26,7 @@ async def run() -> None:
     engine = create_async_engine(settings.database_url, pool_pre_ping=True)
     store = HotStore(engine)
     bus = RedisBus(settings.redis_url, settings.redis_channel)
-    zones = ZoneCatalog('/opt/ais/config/geo/zones.geojson')
+    zones = ZoneCatalog("/opt/ais/config/geo/zones.geojson")
 
     consumer = AIOKafkaConsumer(
         settings.kafka_topic,

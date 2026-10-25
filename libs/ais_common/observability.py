@@ -2,7 +2,7 @@ import logging
 import os
 
 import structlog
-from prometheus_client import Counter, Histogram, Gauge
+from prometheus_client import Counter, Gauge, Histogram
 
 EVENTS_RECEIVED = Counter("ais_events_received_total", "AIS events received", ["source"])
 EVENTS_PUBLISHED = Counter("ais_events_published_total", "AIS events published")

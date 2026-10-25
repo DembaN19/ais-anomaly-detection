@@ -2,8 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections import deque
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from aiokafka import AIOKafkaConsumer
 from prometheus_client import start_http_server
@@ -11,6 +10,7 @@ from prometheus_client import start_http_server
 from libs.ais_common.observability import EVENTS_FAILED, configure_logging
 from libs.ais_common.schemas import AISPosition
 from storage.factory import build_store
+
 from .config import Settings
 
 
@@ -29,18 +29,18 @@ async def run() -> None:
 
     await consumer.start()
     batch: list[AISPosition] = []
-    last_flush = datetime.now(timezone.utc)
+    last_flush = datetime.now(UTC)
     try:
         async for message in consumer:
             try:
                 event = AISPosition.model_validate(json.loads(message.value))
                 batch.append(event)
-                age = (datetime.now(timezone.utc) - last_flush).total_seconds()
+                age = (datetime.now(UTC) - last_flush).total_seconds()
                 if len(batch) >= 250 or age >= 5:
                     await store.append_batch(batch)
                     await consumer.commit()
                     batch.clear()
-                    last_flush = datetime.now(timezone.utc)
+                    last_flush = datetime.now(UTC)
             except Exception:
                 EVENTS_FAILED.labels(consumer="bronze-writer").inc()
                 # Ne pas commit : la partition sera rejouée.

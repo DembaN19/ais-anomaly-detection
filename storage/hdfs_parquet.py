@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-from collections.abc import Sequence
 import os
 import uuid
+from collections.abc import Sequence
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -23,7 +23,11 @@ class HDFSParquetStore:
         if not events:
             return
         event = events[0]
-        path = f"{self.base_path}/year={event.observed_at:%Y}/month={event.observed_at:%m}/day={event.observed_at:%d}/hour={event.observed_at:%H}/part-{uuid.uuid4()}.parquet"
+        dt = event.observed_at
+        path = (
+            f"{self.base_path}/year={dt:%Y}/month={dt:%m}/day={dt:%d}/hour={dt:%H}"
+            f"/part-{uuid.uuid4()}.parquet"
+        )
         table = pa.Table.from_pylist([e.model_dump(mode="python") for e in events])
         with self.fs.open_output_stream(path) as sink:
             pq.write_table(table, sink, compression="zstd")

@@ -1,8 +1,11 @@
 from __future__ import annotations
+
 import asyncio
+
 import structlog
 from fastapi import WebSocket
 from redis.asyncio import Redis
+
 from libs.ais_common.observability import WS_CLIENTS
 
 logger = structlog.get_logger()

@@ -1,7 +1,7 @@
 import asyncio
-from collections.abc import AsyncIterator
-from datetime import datetime, timedelta, timezone
 import math
+from collections.abc import AsyncIterator
+from datetime import UTC, datetime, timedelta
 
 from libs.ais_common.schemas import AISPosition
 
@@ -16,7 +16,7 @@ class FixtureAISProvider:
 
     async def stream(self) -> AsyncIterator[AISPosition]:
         while True:
-            now = datetime.now(timezone.utc)
+            now = datetime.now(UTC)
             for index in range(self.vessels):
                 phase = (self._step * 0.03) + index
                 yield AISPosition(
