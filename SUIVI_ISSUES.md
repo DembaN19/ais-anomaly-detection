@@ -151,14 +151,14 @@ Existant : 🟡 `GET /api/v1/vessels/{mmsi}/track` (non branché côté web).
 
 ### [ ] #29 — Dashboard KPI
 Existant : 🟡 `apps/web/src/components/Kpis.tsx`, `/api/v1/kpis`.
-- [ ] Trafic, navires actifs, zones, destinations, ETA, anomalies (cf. `KPI_metier.md`)
+- [x] Trafic, navires actifs, zones, destinations, ETA, anomalies (cf. `KPI_metier.md`) — onglet Analytique, API `/api/v1/analytics/*`
 
 ## Phase 6 — ML (cœur du sujet : détection d'anomalies)
 
 ### [ ] #27 — Détection d'anomalies
 Existant : 🟡 `services/ml/src/ais_ml/anomaly.py` (règle vitesse) ; `/api/v1/anomalies` fait sa propre requête SQL.
 - [x] Règles : arrêt prolongé, variation de vitesse, trajectoire inhabituelle, déviation (C01–C15 dans dbt)
-- [ ] Brancher `ais_ml` dans l'API / Airflow (supprimer la duplication)
+- [ ] Brancher `ais_ml` dans l'API / Airflow (supprimer la duplication) — `/api/v1/anomalies` lit désormais dbt ; `ais_ml` reste à brancher ou retirer
 - [ ] Tests paramétrés par type d'anomalie
 - [x] KPI anomalies alignés sur `KPI_metier.md` (cf. `docs/kpis/couverture-kpi-marts.md`)
 

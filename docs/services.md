@@ -172,7 +172,8 @@ Code : `services/api/src/ais_api/`. Documentation interactive : http://localhost
 | `GET /api/v1/vessels/active?freshness_minutes=15` | navires vus dans les N dernières minutes |
 | `GET /api/v1/vessels/{mmsi}` et `/track?hours=24` | détail et trace d'un navire |
 | `GET /api/v1/kpis` | KPI temps réel (actifs, vitesse moyenne, fraîcheur…) |
-| `GET /api/v1/anomalies` | variations de vitesse ≥ 15 nœuds sur 30 min |
+| `GET /api/v1/anomalies` | anomalies C01–C15 calculées par dbt (`analytics.fct_anomaly_events`) |
+| `GET /api/v1/analytics/*` | marts dbt pour le tableau de bord : `dashboard`, `anomalies`, `kpi-events`, `risk-scores`, `traffic`, `active-vessels`, `speed`, `port-calls`, `port-traffic`, `destinations`, `eta`, `feed-quality`, `vessels/{mmsi}` ; 503 tant que dbt n'a pas tourné |
 | `WS /ws/ais` | positions en direct |
 | `GET /metrics` | métriques Prometheus |
 
@@ -187,6 +188,12 @@ curl "http://localhost:8000/api/v1/vessels/active?freshness_minutes=1440"
 affiche les navires vus dans les **15 dernières minutes**, puis met la carte à jour en direct
 via le WebSocket.
 Code : `apps/web/`.
+
+Deux onglets : **Carte** (temps réel) et **Analytique** (http://localhost:5173/#analytique),
+le tableau de bord des KPI calculés par dbt : synthèse, trafic par zone, navires à risque,
+répartition par type et pavillon, anomalies, escales, destinations, ETA et qualité du flux.
+Cliquer un navire l'affiche sur la carte avec son risque et ses dernières anomalies.
+L'onglet affiche un message tant que le DAG `ais_transformations` n'a pas tourné.
 
 **À savoir** :
 
@@ -222,12 +229,14 @@ http://localhost:9001 (identifiants dans `docker-compose.yml`, à changer hors l
 | `airflow-scheduler` | déclenche les DAG et exécute les tâches (LocalExecutor) |
 | `airflow-dag-processor` | lit les fichiers `airflow/dags/`. Sans lui, aucun DAG n'apparaît (Airflow 3) |
 
-**DAG** (`airflow/dags/`). Ils sont **en pause à la création** et il faut les activer dans
-l'interface :
+**DAG** (`airflow/dags/`). `ais_transformations` démarre dès son premier déploiement ; les
+autres sont **en pause à la création**. Un DAG déjà enregistré garde son état : s'il était en
+pause, l'activer une fois dans l'interface.
 
 | DAG | Fréquence | Action | Sortie |
 |---|---|---|---|
-| `ais_transformations` | 5 min | `dbt build` | tables `analytics.*` |
+| `ais_transformations` | 5 min | `dbt seed` + `dbt run`, puis `dbt test` | tables `analytics.*` (onglet Analytique) |
+| `ais_full_refresh` | manuel | `dbt build --full-refresh` | reconstruction complète (panne > 48 h, seuils, seeds ports) |
 | `ais_quality` | 5 min | `scripts/check_freshness.py` : dernière position < 120 s | tâche verte ou rouge |
 | `ais_ml_features` | 1 h | `scripts/build_features.py` | `features.vessel_recent_features` |
 
