@@ -1,0 +1,25 @@
+{
+  "$schema":"https://json-schema.org/draft/2020-12/schema",
+  "title":"AISPositionV1",
+  "type":"object",
+  "additionalProperties":false,
+  "required":["schema_version","event_id","source","observed_at","ingested_at","mmsi","latitude","longitude"],
+  "properties":{
+    "schema_version":{"const":"1.0"},
+    "event_id":{"type":"string","format":"uuid"},
+    "source":{"type":"string","minLength":1,"maxLength":80},
+    "observed_at":{"type":"string","format":"date-time"},
+    "ingested_at":{"type":"string","format":"date-time"},
+    "mmsi":{"type":"integer","minimum":100000000,"maximum":999999999},
+    "imo":{"type":["integer","null"]},
+    "vessel_name":{"type":["string","null"]},
+    "latitude":{"type":"number","minimum":-90,"maximum":90},
+    "longitude":{"type":"number","minimum":-180,"maximum":180},
+    "sog_knots":{"type":["number","null"],"minimum":0,"maximum":102.2},
+    "cog_deg":{"type":["number","null"],"minimum":0,"exclusiveMaximum":360},
+    "heading_deg":{"type":["integer","null"],"minimum":0,"maximum":511},
+    "vessel_type":{"type":["integer","null"],"minimum":0,"maximum":99},
+    "destination":{"type":["string","null"],"maxLength":120},
+    "eta":{"type":["string","null"],"format":"date-time"}
+  }
+}

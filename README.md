@@ -1,93 +1,266 @@
-# AIS_detecteur_anomalie
+# AIS Horn of Africa Platform — Complete Reference Implementation
 
+Plateforme data temps réel pour le suivi AIS dans la Corne de l'Afrique.
 
+> **Statut** : référence de développement/POC industrialisable. Le flux local est entièrement démontrable avec le provider `fixture`. Le branchement à un fournisseur AIS réel reste un adaptateur à configurer.
 
-## Getting started
+## Architecture
 
-To make it easy for you to get started with GitLab, here's a list of recommended next steps.
+```text
+AIS Provider / Fixture
+        |
+        v
+ Python ingestion  -----> metrics
+        |
+        v
+ Kafka: ais.positions.v1
+        |
+        +--------------------------+
+        |                          |
+        v                          v
+ hot-state consumer          bronze writer
+        |                          |
+        v                          v
+ PostgreSQL/PostGIS           Parquet
+        |                    local / S3 / HDFS
+        |                          |
+        v                          v
+ FastAPI <---- Redis Pub/Sub   dbt Core
+        |                          |
+        +------ WebSocket <--------+
+        |
+        v
+ React + TypeScript + MapLibre
 
-Already a pro? Just edit this README.md and make it your own. Want to make it easy? [Use the template at the bottom](#editing-this-readme)!
-
-## Add your files
-
-* [Create](https://docs.gitlab.com/user/project/repository/web_editor/#create-a-file) or [upload](https://docs.gitlab.com/user/project/repository/web_editor/#upload-a-file) files
-* [Add files using the command line](https://docs.gitlab.com/topics/git/add_files/#add-files-to-a-git-repository) or push an existing Git repository with the following command:
-
+Airflow --> freshness / dbt build / data quality / features / ML
+Prometheus --> API / pipeline metrics
+Grafana --> dashboards
 ```
-cd existing_repo
-git remote add origin https://gitlab.com/utt-group7055140/ais_detecteur_anomalie.git
-git branch -M main
-git push -uf origin main
+
+## Principes d'architecture
+
+1. Kafka porte le flux événementiel continu.
+2. Airflow orchestre les traitements planifiés et les contrôles ; il ne transporte pas chaque message AIS.
+3. PostgreSQL/PostGIS est le **hot store** pour l'état courant et les requêtes carte.
+4. Parquet sur filesystem/S3/HDFS est le durable historique dans le mode lake.
+5. Snowflake est un backend analytique optionnel piloté par dbt.
+6. Les sources AIS sont encapsulées derrière `AISProvider`.
+7. Les contrats de données sont versionnés (`ais.positions.v1`).
+8. Toute consommation est pensée pour être au minimum **at-least-once** et idempotente côté serving.
+9. Le frontend ne connaît ni Kafka, ni HDFS, ni Snowflake.
+10. Les décisions structurantes sont documentées dans `docs/adr/`.
+
+## Périmètre métier initial
+
+### Géographie
+
+Zone opérationnelle initiale : mer Rouge, Bab-el-Mandeb, golfe d'Aden, approches de Djibouti et de Somalie. Les limites exactes doivent être validées par le métier et sont externalisées dans `config/geo/`.
+
+### Utilisateurs
+
+- supervision maritime ;
+- analystes data ;
+- responsables trafic/ports ;
+- équipe projet / démonstration.
+
+### KPI
+
+- navires actifs ;
+- navires par zone ;
+- vitesse moyenne ;
+- destinations ;
+- ETA ;
+- passages portuaires ;
+- anomalies ;
+- fraîcheur des données ;
+- latence ingestion → carte ;
+- Kafka consumer lag.
+
+## Choix de stockage
+
+### POC local
+
+```text
+PostgreSQL/PostGIS + MinIO/Parquet
 ```
 
-## Integrate with your tools
+### Serveur UTT
 
-* [Set up project integrations](https://gitlab.com/utt-group7055140/ais_detecteur_anomalie/-/settings/integrations)
+```text
+PostgreSQL/PostGIS + HDFS ou S3-compatible + Airflow + dbt
+```
 
-## Collaborate with your team
+### Cloud
 
-* [Invite team members and collaborators](https://docs.gitlab.com/user/project/members/)
-* [Create a new merge request](https://docs.gitlab.com/user/project/merge_requests/creating_merge_requests/)
-* [Automatically close issues from merge requests](https://docs.gitlab.com/user/project/issues/managing_issues/#closing-issues-automatically)
-* [Enable merge request approvals](https://docs.gitlab.com/user/project/merge_requests/approvals/)
-* [Set auto-merge](https://docs.gitlab.com/user/project/merge_requests/auto_merge/)
+```text
+PostgreSQL/PostGIS (hot)
++
+Snowflake (RAW/SILVER/MARTS)
++
+dbt-snowflake
+```
 
-## Test and Deploy
+Le code métier reste indépendant du backend via les adapters de stockage.
 
-Use the built-in continuous integration in GitLab.
+## Versions de référence
 
-* [Get started with GitLab CI/CD](https://docs.gitlab.com/ci/quick_start/)
-* [Analyze your code for known vulnerabilities with Static Application Security Testing (SAST)](https://docs.gitlab.com/user/application_security/sast/)
-* [Deploy to Kubernetes, Amazon EC2, or Amazon ECS using Auto Deploy](https://docs.gitlab.com/topics/autodevops/requirements/)
-* [Use pull-based deployments for improved Kubernetes management](https://docs.gitlab.com/user/clusters/agent/)
-* [Set up protected environments](https://docs.gitlab.com/ci/environments/protected_environments/)
+- Python 3.11
+- Node.js 22
+- Airflow 3.3.2
+- dbt Core 1.12.0
+- dbt-postgres 1.11.0
+- dbt-snowflake 1.12.0 (profil cloud optionnel)
 
-***
+Ces versions sont volontairement explicites pour rendre les builds reproductibles. Le dépôt peut évoluer via une mise à jour contrôlée des images et lockfiles.
 
-# Editing this README
+## Démarrage local
 
-When you're ready to make this README your own, just edit this file and use the handy template below (or feel free to structure it however you want - this is just a starting point!). Thanks to [makeareadme.com](https://www.makeareadme.com/) for this template.
+### Prérequis
 
-## Suggestions for a good README
+- Docker Desktop / Docker Engine + Compose
+- Python 3.11+
+- Node.js 22+ si développement frontend hors conteneur
 
-Every project is different, so consider which of these sections apply to yours. The sections used in the template are suggestions for most open source projects. Also keep in mind that while a README can be too long and detailed, too long is better than too short. If you think your README is too long, consider utilizing another form of documentation rather than cutting out information.
+### 1. Configuration
 
-## Name
-Choose a self-explaining name for your project.
+```bash
+cp .env.example .env
+```
 
-## Description
-Let people know what your project can do specifically. Provide context and add a link to any reference visitors might be unfamiliar with. A list of Features or a Background subsection can also be added here. If there are alternatives to your project, this is a good place to list differentiating factors.
+### 2. Démarrer la plateforme
 
-## Badges
-On some READMEs, you may see small images that convey metadata, such as whether or not all the tests are passing for the project. You can use Shields to add some to your README. Many services also have instructions for adding a badge.
+```bash
+docker compose up --build -d
+```
 
-## Visuals
-Depending on what you are making, it can be a good idea to include screenshots or even a video (you'll frequently see GIFs rather than actual videos). Tools like ttygif can help, but check out Asciinema for a more sophisticated method.
+Services :
 
-## Installation
-Within a particular ecosystem, there may be a common way of installing things, such as using Yarn, NuGet, or Homebrew. However, consider the possibility that whoever is reading your README is a novice and would like more guidance. Listing specific steps helps remove ambiguity and gets people to using your project as quickly as possible. If it only runs in a specific context like a particular programming language version or operating system or has dependencies that have to be installed manually, also add a Requirements subsection.
+| Service | URL |
+|---|---|
+| API | http://localhost:8000 |
+| API docs | http://localhost:8000/docs |
+| Web | http://localhost:5173 |
+| Kafka | localhost:9092 |
+| PostgreSQL | localhost:5432 |
+| Redis | localhost:6379 |
+| MinIO | http://localhost:9001 |
+| Airflow | http://localhost:8080 |
+| Prometheus | http://localhost:9090 |
+| Grafana | http://localhost:3000 |
 
-## Usage
-Use examples liberally, and show the expected output if you can. It's helpful to have inline the smallest example of usage that you can demonstrate, while providing links to more sophisticated examples if they are too long to reasonably include in the README.
+### 3. Vérifier
 
-## Support
-Tell people where they can go to for help. It can be any combination of an issue tracker, a chat room, an email address, etc.
+```bash
+curl http://localhost:8000/health/live
+curl http://localhost:8000/api/v1/kpis
+```
 
-## Roadmap
-If you have ideas for releases in the future, it is a good idea to list them in the README.
+Le service `ingestion` génère des positions de démonstration et publie dans Kafka. Le `hot-state` les écrit dans PostgreSQL et publie les événements via Redis. Le frontend les reçoit via WebSocket.
 
-## Contributing
-State if you are open to contributions and what your requirements are for accepting them.
+### 4. Arrêter
 
-For people who want to make changes to your project, it's helpful to have some documentation on how to get started. Perhaps there is a script that they should run or some environment variables that they need to set. Make these steps explicit. These instructions could also be useful to your future self.
+```bash
+docker compose down
+```
 
-You can also document commands to lint the code or run tests. These steps help to ensure high code quality and reduce the likelihood that the changes inadvertently break something. Having instructions for running tests is especially helpful if it requires external setup, such as starting a Selenium server for testing in a browser.
+Pour supprimer également les volumes :
 
-## Authors and acknowledgment
-Show your appreciation to those who have contributed to the project.
+```bash
+docker compose down -v
+```
 
-## License
-For open source projects, say how it is licensed.
+## Développement local hors Docker
 
-## Project status
-If you have run out of energy or time for your project, put a note at the top of the README saying that development has slowed down or stopped completely. Someone may choose to fork your project or volunteer to step in as a maintainer or owner, allowing your project to keep going. You can also make an explicit request for maintainers.
+Backend :
+
+```bash
+python -m venv .venv
+source .venv/bin/activate  # PowerShell: .venv\\Scripts\\Activate.ps1
+pip install -e '.[dev]'
+pytest
+ruff check .
+```
+
+Frontend :
+
+```bash
+cd apps/web
+npm install
+npm run dev
+```
+
+dbt local :
+
+```bash
+cd dbt/ais_analytics
+dbt deps
+dbt debug --target postgres
+dbt build --target postgres
+```
+
+## Structure
+
+```text
+apps/web/                   React TypeScript
+services/ingestion/         acquisition + normalization
+services/stream_processor/  Kafka consumers + serving
+services/api/               REST + WebSocket
+libs/ais_common/            contrats et observabilité
+storage/                    adapters durable store
+ dbt/ais_analytics/         transformations
+ airflow/dags/              orchestration
+infra/                      Docker, PostgreSQL, Kafka, monitoring
+config/                     zones et environnements
+docs/                       architecture, ADR, runbooks, KPI, issues
+tests/                      unit/integration/e2e
+scripts/                    outils développeur
+```
+
+## Flux de données détaillé
+
+### Real-time
+
+```text
+Provider -> Pydantic -> Kafka -> hot-state -> PostgreSQL -> Redis -> WebSocket -> React
+```
+
+### Historical
+
+```text
+Kafka -> bronze-writer -> Parquet -> dbt staging -> intermediate -> marts
+```
+
+### Orchestration
+
+```text
+Airflow -> freshness -> dbt build -> data quality -> features -> reporting
+```
+
+## Robustesse
+
+- validation schema avant publication ;
+- `acks=all` + idempotence Kafka côté producteur ;
+- commits Kafka manuels côté consumers ;
+- retries avec backoff ;
+- DLQ pour messages irrécupérables ;
+- upsert idempotent par `event_id` ;
+- contrôle de fraîcheur ;
+- logs JSON ;
+- Prometheus metrics ;
+- health/readiness endpoints ;
+- secrets via variables d'environnement / Secret Manager en production ;
+- tests unitaires, intégration et data ;
+- CI GitLab ;
+- migrations SQL versionnées ;
+- configuration et géométrie hors code.
+
+## Sécurité
+
+En production : TLS Kafka/Postgres/Redis, authentification API, JWT/OIDC, secrets via Vault/Secrets Manager, principe du moindre privilège, réseau privé, CORS explicite et rotation des credentials.
+
+## Limites connues
+
+- `fixture` est utilisé pour la démonstration sans provider AIS réel ;
+- le polygone fourni est une géométrie de cadrage et doit être remplacé par la frontière métier validée ;
+- le service `bronze-writer` écrit de l'append-only : les doublons éventuels après crash sont dédupliqués dans Silver par `event_id` ;
+- la prédiction ETA et les modèles ML sont scaffoldés mais ne doivent pas être considérés comme validés sans données et évaluation métier.

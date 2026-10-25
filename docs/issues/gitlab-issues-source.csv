@@ -1,0 +1,113 @@
+﻿title,description
+01 — Cadrage du projet,"Définir le périmètre de la plateforme AIS pour la Corne de l’Afrique.
+
+Objectif : suivre les navires en temps réel dans une zone couvrant notamment mer Rouge, golfe d’Aden et approches de Djibouti/Somalie.
+
+Critères d’acceptation : problématique métier, périmètre géographique, utilisateurs cibles et KPI documentés.
+
+/label ~epic::cadrage ~workflow::todo"
+02 — Définir les KPI métier,"Définir les indicateurs : nombre de navires actifs, vitesse moyenne, navires par zone, destinations, ETA, anomalies et trafic par port.
+
+/label ~epic::cadrage ~workflow::todo"
+03 — Étudier les sources AIS,"Comparer les sources AIS accessibles pour le projet : disponibilité, coût, fréquence, couverture de la Corne de l’Afrique, limites et conditions d’utilisation.
+
+/label ~epic::source-ais ~workflow::todo"
+04 — Définir la zone géographique,"Définir la bounding box et les ports/zones d’intérêt : Djibouti, Berbera, Aden, Bab-el-Mandeb, mer Rouge et golfe d’Aden.
+
+/label ~epic::source-ais ~workflow::todo"
+05 — POC récupération AIS,"Créer un premier client permettant de récupérer les données AIS depuis la source retenue et de sauvegarder un échantillon JSON.
+
+/label ~epic::source-ais ~workflow::todo"
+06 — Concevoir le schéma AIS,"Définir le modèle de données : MMSI, IMO, nom, latitude, longitude, vitesse, cap, heading, type, destination, ETA, timestamp, source.
+
+/label ~epic::data-model ~workflow::todo"
+07 — Mettre en place le dépôt GitLab,"Créer l’arborescence du projet, README, conventions Git, branches, merge requests et protection de la branche principale.
+
+/label ~epic::devops ~workflow::todo"
+08 — Développer le service d’ingestion,"Créer le service Python chargé de récupérer les messages AIS et de gérer erreurs, retries, logs et timestamps.
+
+/label ~epic::ingestion ~workflow::todo"
+09 — Mettre en place Kafka,"Créer le topic AIS et publier les événements de position des navires dans Kafka.
+
+/label ~epic::streaming ~workflow::todo"
+10 — Définir le format des événements,"Définir un schéma stable pour les événements AIS et documenter les champs obligatoires et optionnels.
+
+/label ~epic::streaming ~workflow::todo"
+11 — Gérer la déduplication,"Éviter les doublons de positions pour un même navire et timestamp/message.
+
+/label ~epic::data-quality ~workflow::todo"
+12 — Stockage RAW / Bronze,"Conserver les événements AIS bruts avec timestamp d’ingestion et métadonnées de source.
+
+/label ~epic::storage ~workflow::todo"
+13 — Stockage Silver,"Nettoyer et typer les positions AIS : coordonnées, vitesse, cap, dates et identifiants.
+
+/label ~epic::storage ~workflow::todo"
+14 — Partitionnement des données,"Étudier et implémenter le partitionnement par date et/ou zone pour optimiser les traitements.
+
+/label ~epic::storage ~workflow::todo"
+15 — Data Quality AIS,"Mettre en place les contrôles : latitude/longitude valides, MMSI présent, vitesse plausible, timestamp cohérent.
+
+/label ~epic::data-quality ~workflow::todo"
+16 — Modèle analytique navires,"Créer les tables/dimensions et faits nécessaires à l’analyse historique des navires.
+
+/label ~epic::dbt ~workflow::todo"
+17 — Modèles dbt staging,"Créer les modèles dbt de staging à partir des données AIS nettoyées.
+
+/label ~epic::dbt ~workflow::todo"
+18 — Marts trafic maritime,"Créer les marts : trafic par zone, port, navire, destination et période.
+
+/label ~epic::dbt ~workflow::todo"
+19 — Pipeline temps réel Spark,"Étudier puis implémenter un traitement Spark Structured Streaming pour agréger les événements AIS.
+
+/label ~epic::spark ~workflow::todo"
+20 — API backend FastAPI,"Créer une API exposant les navires actifs, leurs dernières positions et les KPI.
+
+/label ~epic::backend ~workflow::todo"
+21 — WebSocket temps réel,"Mettre en place un WebSocket pour pousser les nouvelles positions AIS vers le frontend sans polling agressif.
+
+/label ~epic::backend ~workflow::todo"
+22 — Frontend React TypeScript,"Créer l’application web React + TypeScript avec structure de pages, composants et gestion d’état.
+
+/label ~epic::frontend ~workflow::todo"
+23 — Carte temps réel,"Afficher les navires sur une carte avec position, cap, vitesse et informations principales.
+
+/label ~epic::frontend ~workflow::todo"
+24 — Fiche navire,"Ajouter une fiche détaillée au clic sur un navire : MMSI, nom, type, vitesse, destination, ETA et dernière position.
+
+/label ~epic::frontend ~workflow::todo"
+25 — Historique des trajectoires,"Permettre d’afficher la trajectoire historique d’un navire sur une période donnée.
+
+/label ~epic::analytics ~workflow::todo"
+26 — Prédiction ETA,"Construire un modèle permettant d’estimer l’heure d’arrivée d’un navire à partir de sa position, vitesse, cap, destination et historique.
+
+/label ~epic::ml ~workflow::todo"
+27 — Détection d’anomalies,"Détecter des comportements inhabituels : arrêt prolongé, variation de vitesse, trajectoire inhabituelle ou déviation significative.
+
+/label ~epic::ml ~workflow::todo"
+28 — Prévision du trafic,"Prévoir le volume de navires entrant dans une zone ou arrivant à un port sur les prochaines heures/jours.
+
+/label ~epic::ml ~workflow::todo"
+29 — Dashboard KPI,"Créer un dashboard présentant trafic, navires actifs, zones, destinations, ETA et anomalies.
+
+/label ~epic::analytics ~workflow::todo"
+30 — Tests automatisés,"Ajouter tests unitaires, tests API, tests de pipeline et tests dbt/Data Quality.
+
+/label ~epic::devops ~workflow::todo"
+31 — CI/CD GitLab,"Mettre en place GitLab CI : lint, tests, build Docker et déploiement selon l’environnement.
+
+/label ~epic::devops ~workflow::todo"
+32 — Dockerisation,"Conteneuriser ingestion, backend, frontend et composants nécessaires au développement local.
+
+/label ~epic::devops ~workflow::todo"
+33 — Monitoring,"Mettre en place logs et métriques : latence ingestion, retard Kafka, nombre d’événements, erreurs et fraîcheur des données.
+
+/label ~epic::monitoring ~workflow::todo"
+34 — Sécurité et secrets,"Gérer les clés API, variables d’environnement, secrets CI/CD et accès aux services sans exposer de credentials.
+
+/label ~epic::security ~workflow::todo"
+35 — Documentation architecture,"Documenter architecture, flux de données, choix techniques, limites et décisions d’architecture.
+
+/label ~epic::documentation ~workflow::todo"
+36 — Préparer démonstration finale,"Préparer un scénario de démonstration de bout en bout : réception AIS → Kafka → traitement → API → carte temps réel → prédiction/anomalie.
+
+/label ~epic::documentation ~workflow::todo"
