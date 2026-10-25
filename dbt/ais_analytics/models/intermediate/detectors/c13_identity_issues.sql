@@ -6,9 +6,9 @@
 --                      émetteurs sous le même MMSI
 -- Le pavillon étant déduit du MID, l'incohérence MID / pavillon déclaré n'est pas testable.
 with identities as (
-    select mmsi, imo, vessel_name, observed_at
-    from {{ ref('stg_vessel_position_events') }}
-    where observed_at >= {{ hours_ago(var('c13_identity_window_days') * 24) }}
+    select mmsi, imo, vessel_name, first_seen, last_seen
+    from {{ ref('int_vessel_identity') }}
+    where last_seen >= {{ hours_ago(var('c13_identity_window_days') * 24) }}
 ),
 
 per_imo as (
@@ -17,12 +17,11 @@ per_imo as (
         count(distinct vessel_name) as names,
         count(distinct mmsi) as mmsis
     from identities
-    where imo is not null
     group by imo
 ),
 
 per_vessel as (
-    select mmsi, imo, min(observed_at) as first_seen, max(observed_at) as last_seen
+    select mmsi, imo, min(first_seen) as first_seen, max(last_seen) as last_seen
     from identities
     group by mmsi, imo
 ),

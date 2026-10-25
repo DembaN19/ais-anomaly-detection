@@ -1,7 +1,23 @@
 -- Paires de navires à moins de 1 NM (seuil E2, le plus large) dans la même fenêtre.
 -- Le préfiltre en degrés évite de calculer la distance de toutes les paires.
+-- Incrémental : les fenêtres de la période glissante sont recalculées.
+{{ config(
+    materialized='incremental',
+    incremental_strategy='delete+insert',
+    unique_key='bucket_start',
+    incremental_predicates=[reprocess_predicate('bucket_start')],
+    cluster_by=['to_date(bucket_start)'],
+    indexes=[
+      {'columns': ['mmsi', 'other_mmsi', 'bucket_start']},
+      {'columns': ['bucket_start'], 'type': 'brin'},
+    ],
+) }}
+
 with buckets as (
     select * from {{ ref('int_vessel_buckets') }}
+    {%- if is_incremental() %}
+    where bucket_start >= {{ reprocess_start() }}
+    {%- endif %}
 ),
 
 pairs as (
@@ -23,10 +39,6 @@ pairs as (
      and abs(a.longitude - b.longitude) < 0.03
 )
 
-select
-    *,
-    ({{ epoch_seconds('bucket_start') }}
-     - {{ epoch_seconds('lag(bucket_start) over (partition by mmsi, other_mmsi order by bucket_start)') }}
-    ) / 60.0 as minutes_since_prev
+select *
 from pairs
 where distance_m <= {{ var('e2_distance_m') }}

@@ -157,6 +157,9 @@ seeds:
 unit_tests:
   - name: c05_flags_speed_jump_within_one_minute_only
     model: c05_speed_changes
+    overrides:
+      macros:
+        is_incremental: false
     given:
       - input: ref('int_position_segments')
         rows:
@@ -169,6 +172,9 @@ unit_tests:
 
   - name: c04_ignores_course_changes_at_low_speed
     model: c04_course_changes
+    overrides:
+      macros:
+        is_incremental: false
     given:
       - input: ref('int_position_segments')
         rows:
@@ -181,6 +187,9 @@ unit_tests:
 
   - name: c06_reports_last_known_position_of_long_silences
     model: c06_ais_gaps
+    overrides:
+      macros:
+        is_incremental: false
     given:
       - input: ref('int_position_segments')
         rows:
@@ -193,7 +202,7 @@ unit_tests:
   - name: destinations_are_normalized_to_locode
     model: int_destinations
     given:
-      - input: ref('stg_vessel_position_events')
+      - input: ref('int_declared_destinations')
         rows:
           - {destination: 'EG PSD>PORT SAID'}
           - {destination: 'djibouti'}

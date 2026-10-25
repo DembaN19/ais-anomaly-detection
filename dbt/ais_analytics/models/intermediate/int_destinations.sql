@@ -1,14 +1,12 @@
 -- Destination déclarée -> port UN/LOCODE (S04). Reconnue si le texte normalisé est un alias
 -- connu ou directement un LOCODE du référentiel des ports.
-with raw as (
-    select distinct destination
-    from {{ ref('stg_vessel_position_events') }}
-    where destination is not null
-),
+-- Dimension : reconstruite en entier à chaque run, pour suivre immédiatement les seeds
+-- ports / port_aliases.
+{{ config(materialized='table', indexes=[{'columns': ['destination'], 'unique': true}]) }}
 
-normalized as (
+with normalized as (
     select destination, {{ normalize_destination('destination') }} as destination_token
-    from raw
+    from {{ ref('int_declared_destinations') }}
 )
 
 select

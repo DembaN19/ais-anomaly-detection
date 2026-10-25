@@ -59,6 +59,10 @@ vars:
   # Prétraitement §3.1 : MID valides des navires (exclut stations de base, SAR, AtoN, balises).
   mmsi_mid_min: 201
   mmsi_mid_max: 775
+  # Incrémental : période recalculée à chaque run (doit couvrir la plus longue panne tolérée de
+  # la chaîne Airflow) et marge pour les messages committés en retard par hot-state.
+  incremental_reprocess_hours: 48
+  ingestion_lookback_minutes: 60
   # Au-delà, deux positions successives ne forment plus un même épisode.
   episode_max_gap_seconds: 3600
   moving_sog_knots: 0.5

@@ -2,9 +2,12 @@
 -- le prétraitement (MMSI invalides, doublons), navires sans message statique, délai de
 -- réception. Les messages rejetés par hot-state (DLQ Kafka) n'arrivent pas en base et ne sont
 -- pas comptés ici : voir la métrique Prometheus ais_events_failed_total.
+{{ bucket_aggregate_config('observed_hour', extra_keys=['source']) }}
+
 with raw as (
     select date_trunc('hour', observed_at) as observed_hour, source, count(*) as raw_messages
     from {{ source('serving', 'vessel_position_events') }}
+    where {{ in_reprocess_window('observed_at') }}
     group by 1, 2
 ),
 
@@ -19,6 +22,7 @@ kept as (
             order by {{ epoch_seconds('ingested_at') }} - {{ epoch_seconds('observed_at') }}
         ) as p95_latency_seconds
     from {{ ref('stg_vessel_position_events') }}
+    where {{ in_reprocess_window('observed_at') }}
     group by 1, 2
 ),
 
@@ -27,6 +31,7 @@ static_coverage as (
     from (
         select date_trunc('hour', observed_at) as observed_hour, source, mmsi
         from {{ ref('stg_vessel_position_events') }}
+        where {{ in_reprocess_window('observed_at') }}
         group by 1, 2, 3
         having max(vessel_type) is null and max(vessel_name) is null
     ) v

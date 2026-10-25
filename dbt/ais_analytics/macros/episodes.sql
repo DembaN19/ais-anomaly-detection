@@ -28,12 +28,59 @@
 {%- endmacro %}
 
 {#
+  Rows of `relation` an episode model must (re)process.
+  Full refresh: every row. Incremental: rows of the entities (`keys`) active since
+  reprocess_start(), starting from the earliest of
+    - the beginning of their episodes already stored and still open at that bound;
+    - reprocess_start() - `lookback_minutes`: an episode not stored yet was shorter than its
+      minimum duration at the previous run, so it started at most that long before the bound.
+  An ongoing episode is thus recomputed whole and never cut. The model deletes its rows
+  ending after reprocess_start() for those entities (see episode_config) and must only emit
+  episodes ending after it (see ends_in_window).
+#}
+{% macro episode_scope(relation, keys, time_col, lookback_minutes=0) -%}
+  {%- if is_incremental() -%}
+  select s.*
+  from {{ relation }} s
+  join (
+      select
+          {% for k in keys %}a.{{ k }}, {% endfor %}
+          least(
+              {{ add_minutes(reprocess_start(), -lookback_minutes) }},
+              coalesce(o.open_start, {{ reprocess_start() }})
+          ) as recompute_from
+      from (
+          select distinct {{ keys | join(', ') }}
+          from {{ relation }}
+          where {{ time_col }} >= {{ reprocess_start() }}
+      ) a
+      left join (
+          select {{ keys | join(', ') }}, min(started_at) as open_start
+          from {{ this }}
+          where ended_at >= {{ reprocess_start() }}
+          group by {{ keys | join(', ') }}
+      ) o on {% for k in keys %}o.{{ k }} = a.{{ k }}{% if not loop.last %} and {% endif %}{% endfor %}
+  ) b
+    on {% for k in keys %}b.{{ k }} = s.{{ k }} and {% endfor %}s.{{ time_col }} >= b.recompute_from
+  {%- else -%}
+  select * from {{ relation }}
+  {%- endif -%}
+{%- endmacro %}
+
+{# `having` condition: on incremental runs, only episodes ending in the rolling window are
+   emitted (the older ones are kept untouched in the table). #}
+{% macro ends_in_window(ended_expr) -%}
+  {%- if is_incremental() -%} {{ ended_expr }} >= {{ reprocess_start() }} {%- else -%} true {%- endif -%}
+{%- endmacro %}
+
+{#
   One row per episode of positions (from int_position_segments) matching `condition`
   for at least `min_minutes`. Used by C01, C02, C03, C12 and C15.
 #}
 {% macro position_episodes(condition, min_minutes, extra_having='true') -%}
   with __segments as (
-      select * from {{ ref('int_position_segments') }}
+      {{ episode_scope(ref('int_position_segments'), ['mmsi'], 'observed_at',
+                       min_minutes + var('episode_max_gap_seconds') // 60) }}
   ),
   __episodes as (
       {{ islands('__segments', 'mmsi', 'observed_at', condition,
@@ -61,6 +108,7 @@
   having ({{ epoch_seconds('max(observed_at)') }} - {{ epoch_seconds('min(observed_at)') }}) / 60.0
          >= {{ min_minutes }}
      and ({{ extra_having }})
+     and {{ ends_in_window('max(observed_at)') }}
 {%- endmacro %}
 
 {#
@@ -69,8 +117,17 @@
 #}
 {% macro pair_episodes(condition, min_minutes, extra_having='true') -%}
   {%- set bucket = var('encounter_bucket_minutes') -%}
-  with __pairs as (
-      select * from {{ ref('int_vessel_pairs') }}
+  with __scoped as (
+      {{ episode_scope(ref('int_vessel_pairs'), ['mmsi', 'other_mmsi'], 'bucket_start',
+                       min_minutes + 2 * bucket) }}
+  ),
+  __pairs as (
+      select
+          *,
+          ({{ epoch_seconds('bucket_start') }}
+           - {{ epoch_seconds('lag(bucket_start) over (partition by mmsi, other_mmsi order by bucket_start)') }}
+          ) / 60.0 as minutes_since_prev
+      from __scoped
   ),
   __episodes as (
       {{ islands('__pairs', 'mmsi, other_mmsi', 'bucket_start', condition,
@@ -95,4 +152,24 @@
   having ({{ epoch_seconds('max(bucket_start)') }} - {{ epoch_seconds('min(bucket_start)') }}) / 60.0
          + {{ bucket }} >= {{ min_minutes }}
      and ({{ extra_having }})
+     and {{ ends_in_window(add_minutes('max(bucket_start)', bucket)) }}
+{%- endmacro %}
+
+{#
+  Incremental config shared by episode / event tables: delete+insert per entity (`keys`),
+  restricted by `incremental_predicates` to the rows ending in the rolling window, so the
+  history before reprocess_start() is never rewritten.
+#}
+{% macro episode_config(keys=['mmsi'], time_col='ended_at') -%}
+  {{ config(
+      materialized='incremental',
+      incremental_strategy='delete+insert',
+      unique_key=keys,
+      incremental_predicates=[reprocess_predicate(time_col)],
+      cluster_by=['to_date(' ~ time_col ~ ')'],
+      indexes=[
+        {'columns': keys + ['started_at']},
+        {'columns': [time_col], 'type': 'brin'},
+      ],
+  ) }}
 {%- endmacro %}

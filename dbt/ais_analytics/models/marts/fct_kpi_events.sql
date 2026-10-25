@@ -120,48 +120,31 @@ d5 as (
       )
 ),
 
-destination_changes as (
-    select *
-    from (
-        select
-            mmsi, observed_at, latitude, longitude, zone_id, in_port,
-            {{ normalize_destination('destination') }} as destination_token,
-            lag({{ normalize_destination('destination') }}) over (partition by mmsi order by observed_at)
-                as prev_destination_token,
-            lag(observed_at) over (partition by mmsi order by observed_at) as prev_observed_at
-        from {{ ref('int_position_segments') }}
-        where destination is not null
-    ) d
-    where prev_destination_token is not null
-      and destination_token <> prev_destination_token
-      and not in_port
-),
-
 d6 as (
     select 'KPI-D6', 'narcotrafic', mmsi, other_mmsi, started_at, ended_at,
            latitude, longitude, zone_id, criterion_id, 'Trajectoire incohérente avec la destination'
     from anomalies where criterion_id = 'C12'
     union all
-    select 'KPI-D6', 'narcotrafic', c.mmsi, null, c.prev_observed_at, c.observed_at,
+    select 'KPI-D6', 'narcotrafic', c.mmsi, null, c.started_at, c.ended_at,
            c.latitude, c.longitude, c.zone_id, 'destination',
            'Destination changée en mer : ' || c.prev_destination_token || ' -> ' || c.destination_token
-    from destination_changes c
+    from {{ ref('int_destination_changes') }} c
     where not exists (
         select 1 from {{ ref('c15_port_calls') }} pc
         where pc.mmsi = c.mmsi
-          and pc.arrival_at <= c.observed_at
-          and pc.departure_at >= c.prev_observed_at
+          and pc.started_at <= c.ended_at
+          and pc.ended_at >= c.started_at
     )
 ),
 
 d7 as (
-    select 'KPI-D7', 'narcotrafic', pc.mmsi, cast(null as bigint), pc.arrival_at, pc.departure_at,
+    select 'KPI-D7', 'narcotrafic', pc.mmsi, cast(null as bigint), pc.started_at, pc.ended_at,
            pc.latitude, pc.longitude, cast(null as varchar(80)), 'C15',
            'Escale récente dans un port à risque : ' || pc.port_locode
     from {{ ref('c15_port_calls') }} pc
     join {{ ref('ports') }} p on p.locode = pc.port_locode
     where p.is_risk
-      and pc.arrival_at >= {{ hours_ago(var('provenance_window_days') * 24) }}
+      and pc.started_at >= {{ hours_ago(var('provenance_window_days') * 24) }}
     union all
     select 'KPI-D7', 'narcotrafic', mmsi, null, min(observed_at), max(observed_at),
            avg(latitude), avg(longitude), max(zone_id), 'zone',
@@ -206,7 +189,7 @@ e4 as (
 ),
 
 e5 as (
-    select 'KPI-E5', 'sanctions', pc.mmsi, cast(null as bigint), pc.arrival_at, pc.departure_at,
+    select 'KPI-E5', 'sanctions', pc.mmsi, cast(null as bigint), pc.started_at, pc.ended_at,
            pc.latitude, pc.longitude, cast(null as varchar(80)), 'C15',
            'Escale dans un port sous sanctions : ' || pc.port_locode
     from {{ ref('c15_port_calls') }} pc

@@ -1,3 +1,5 @@
+{{ bucket_aggregate_config('observed_hour', extra_keys=['mmsi']) }}
+
 select
     mmsi,
     zone_id,
@@ -8,4 +10,5 @@ select
     min(observed_at) as first_seen_at,
     max(observed_at) as last_seen_at
 from {{ ref('stg_vessel_position_events') }}
+where {{ in_reprocess_window('observed_at') }}
 group by 1, 2, 3

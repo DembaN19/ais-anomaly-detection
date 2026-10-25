@@ -1,5 +1,8 @@
 -- Événements des critères communs C01–C15 (KPI_metier.md §3.2), une ligne par événement.
 -- C11 (approche côtière hors port) n'est pas calculé : il demande un trait de côte.
+-- Vue : les détecteurs sont incrémentaux, l'union reste toujours à jour sans recopie.
+{{ config(materialized='view') }}
+
 with events as (
     select 'C01' as criterion_id, 'Immobilisation' as criterion_label, mmsi,
            cast(null as bigint) as other_mmsi, started_at, ended_at, duration_minutes,
@@ -87,7 +90,7 @@ with events as (
     from {{ ref('c14_draught_changes') }}
 
     union all
-    select 'C15', 'Escale', mmsi, null, arrival_at, departure_at, duration_minutes,
+    select 'C15', 'Escale', mmsi, null, started_at, ended_at, duration_minutes,
            latitude, longitude, null,
            port_locode || ' (' || berth_state || ')'
     from {{ ref('c15_port_calls') }}

@@ -115,9 +115,54 @@ chaque critère et chaque KPI se déclenche sur le scénario prévu, et seulemen
 test. `dbt build` : 97 / 97 (modèles, seeds, tests de schéma, tests unitaires), base vide
 comprise.
 
-Non vérifié : comportement sur des volumes réels (tables recalculées en entier toutes les
-5 min ; à passer en incrémental si le volume augmente) et compatibilité Snowflake (macros
-prévues, non exécutées).
+Non vérifié : volumes réels et exécution sur Snowflake (macros et `cluster_by` prévus, non
+exécutés).
+
+## 5 bis. Matérialisation incrémentale
+
+Les faits, événements et agrégats temporels sont incrémentaux ; les dimensions et tables
+d'état courant restent reconstruites en entier à chaque run (petites, et elles suivent
+immédiatement les seeds).
+
+| Modèle | Matérialisation | Clé / fenêtre |
+|---|---|---|
+| `silver_ais_positions`, `fct_vessel_position`, `int_declared_destinations` | incrémental `append` + anti-jointure | filigrane `ingested_at` (marge `ingestion_lookback_minutes`) ou `processed_at` |
+| `int_position_segments` | incrémental `delete+insert` | `event_id` ; par navire, depuis sa plus ancienne nouvelle position, avec la position précédente en contexte (exact avec des données en retard) |
+| `int_vessel_identity`, `int_vessel_latest` | incrémental `delete+insert` | (MMSI, IMO, nom) / MMSI, fusion avec l'état stocké |
+| Détecteurs C01–C10, C12, C14, C15, co-localisation, `int_destination_changes` | incrémental `delete+insert` + `incremental_predicates` | par navire (ou paire) ; seules les lignes finissant dans la fenêtre glissante sont remplacées |
+| `int_vessel_buckets`, `int_vessel_pairs`, `int_vessel_hourly`, `fct_traffic_hourly`, `fct_zone_traffic`, `mart_speed_stats`, `mart_feed_quality` | incrémental `delete+insert` | heures (ou fenêtres de 10 min) de la fenêtre glissante |
+| `mart_density_grid` | incrémental `delete+insert` | jours de la fenêtre glissante |
+| `fct_anomaly_events` | vue | union des détecteurs |
+| `dim_vessel`, `int_destinations`, `c13_identity_issues`, `fct_kpi_events`, `fct_port_calls`, `mart_*` d'état courant, `mart_risk_scores`, `mart_dashboard_kpis` | table (reconstruction complète) | — |
+
+**Fenêtre glissante** : `incremental_reprocess_hours` (48 h par défaut), bornée sur l'heure
+(ou le jour) et figée à la compilation depuis `run_started_at`, si bien que le `SELECT` et le
+`DELETE` utilisent la même borne. Un épisode encore ouvert à la borne est recalculé depuis son
+début ; un épisode pas encore qualifié est rattrapé par une marge de « durée minimale + écart ».
+
+**Pruning** : `cluster_by` (`to_date(...)`, MMSI) pour Snowflake ; index B-tree sur les clés et
+BRIN sur les colonnes temporelles pour PostgreSQL (`cluster_by` n'existe pas sur
+dbt-postgres).
+
+**Vérification** : sur les scénarios synthétiques, une construction en deux lots (borne de
+fenêtre au milieu des épisodes, 5 configurations de fenêtre et de découpage) puis un run sans
+nouvelle donnée donnent un résultat identique, table par table, à une reconstruction
+complète. Le test a révélé et fait corriger trois cas : épisodes non qualifiés coupés à la
+borne, saut consécutif (E4) perdu à la borne, borne journalière dépendante du fuseau de la
+session.
+
+**Règles d'exploitation** :
+
+- après une panne de la chaîne plus longue que la fenêtre, ou l'arrivée de données plus
+  anciennes que la fenêtre : `dbt build --full-refresh` ;
+- après une modification des seuils (variables `c..`) : `dbt build --full-refresh`, sinon
+  seule la fenêtre récente utilise les nouveaux seuils ;
+- après une modification de `sanctioned_vessels`, `fishing_authorizations`,
+  `flags_of_convenience` ou des colonnes `is_risk` / `is_sanctioned` des ports : rien à faire,
+  les tables qui en dépendent sont reconstruites à chaque run ;
+- après une modification des coordonnées / rayons de `ports` ou de `port_aliases` :
+  `dbt build --full-refresh`, car le port le plus proche et la destination de chaque position
+  sont stockés dans `int_position_segments`.
 
 ## 6. Décisions à prendre avec le métier
 

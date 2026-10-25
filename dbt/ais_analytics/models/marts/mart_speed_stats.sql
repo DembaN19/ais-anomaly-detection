@@ -1,5 +1,7 @@
 -- S02 Vitesse : navires en mouvement (SOG > 0,5 nd) seulement, moyenne par navire puis entre
 -- navires pour ne pas surpondérer ceux qui émettent le plus ; médiane et 95e percentile.
+{{ bucket_aggregate_config('observed_hour', extra_keys=['zone_id']) }}
+
 with per_vessel as (
     select
         date_trunc('hour', observed_at) as observed_hour,
@@ -9,6 +11,7 @@ with per_vessel as (
         avg(sog_knots) as vessel_avg_sog
     from {{ ref('stg_vessel_position_events') }}
     where sog_knots > {{ var('moving_sog_knots') }}
+      and {{ in_reprocess_window('observed_at') }}
     group by 1, 2, 3, 4
 )
 

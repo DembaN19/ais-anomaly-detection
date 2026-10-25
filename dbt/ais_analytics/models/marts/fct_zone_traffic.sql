@@ -1,4 +1,4 @@
-{{ config(materialized='table') }}
+{{ bucket_aggregate_config('observed_hour', extra_keys=['zone_id']) }}
 
 -- S03 Navires par zone : navires distincts et temps de présence cumulé par zone et par heure.
 -- Le temps de présence somme les intervalles entre deux positions successives dans la même
@@ -17,4 +17,5 @@ select
     ) / 3600.0 as presence_hours
 from {{ ref('int_position_segments') }}
 where zone_id is not null
+  and {{ in_reprocess_window('observed_at') }}
 group by 1, 2

@@ -1,6 +1,7 @@
 -- C15 Escale : dans le rayon d'un port du référentiel, SOG < 0,5 nd ou statut 5 « amarré »,
 -- pendant ≥ 30 min. Le port de l'escale est le plus proche ; l'état (à quai / au mouillage)
 -- vient du statut de navigation déclaré.
+{{ episode_config() }}
 with calls as (
     {{ position_episodes(
         "in_port and (sog_knots <= " ~ var('c15_sog_max') ~ " or navigational_status = 5)",
@@ -12,8 +13,8 @@ select
     mmsi,
     island_id,
     nearest_port_locode as port_locode,
-    started_at as arrival_at,
-    ended_at as departure_at,
+    started_at,
+    ended_at,
     duration_minutes,
     latitude,
     longitude,

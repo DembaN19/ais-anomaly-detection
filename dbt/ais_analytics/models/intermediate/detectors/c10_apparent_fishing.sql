@@ -2,8 +2,9 @@
 -- virages répétés (variation moyenne du COG ≥ 15° entre positions), ou statut 7 « en pêche ».
 -- La variation moyenne du COG remplace la « forte variabilité » : seuil à calibrer (§5.1).
 {%- set window = var('c10_window_minutes') %}
+{{ episode_config() }}
 with segments as (
-    select * from {{ ref('int_position_segments') }}
+    {{ episode_scope(ref('int_position_segments'), ['mmsi'], 'observed_at', 3 * window) }}
 ),
 
 windows as (
@@ -56,3 +57,4 @@ select
     max(declared_fishing) as declared_fishing
 from episodes
 group by mmsi, island_id
+having {{ ends_in_window(add_minutes('max(bucket_start)', window)) }}

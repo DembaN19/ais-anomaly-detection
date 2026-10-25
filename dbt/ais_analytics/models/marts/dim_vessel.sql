@@ -1,36 +1,8 @@
 -- Référentiel navires : dernières données statiques connues, pavillon (MID) et profil de
 -- risque statique (KPI-E8). L'âge du navire n'est pas disponible en AIS : le critère
--- « pétrolier de 15 ans ou plus » n'est pas évalué.
-with positions as (
-    select * from {{ ref('stg_vessel_position_events') }}
-),
-
-seen as (
-    select mmsi, min(observed_at) as first_observed_at, max(observed_at) as last_observed_at
-    from positions
-    group by mmsi
-),
-
-last_position as (
-    select mmsi, latitude, longitude, sog_knots, zone_id, flag_country
-    from (
-        select *, row_number() over (partition by mmsi order by observed_at desc) as rn
-        from positions
-    ) ranked
-    where rn = 1
-),
-
-last_static as (
-    select mmsi, imo, vessel_name, vessel_type, vessel_type_group, destination, eta, draught_m
-    from (
-        select *, row_number() over (partition by mmsi order by observed_at desc) as rn
-        from positions
-        where vessel_name is not null or vessel_type is not null or imo is not null
-    ) ranked
-    where rn = 1
-),
-
-identity as (
+-- « pétrolier de 15 ans ou plus » n'est pas évalué. Table recalculée à chaque run à partir de
+-- int_vessel_latest (une ligne par navire), pour suivre immédiatement les seeds de sanctions.
+with identity as (
     select mmsi, count(*) as identity_issue_count
     from {{ ref('c13_identity_issues') }}
     group by mmsi
@@ -38,35 +10,33 @@ identity as (
 
 profiled as (
     select
-        s.mmsi,
-        st.imo,
-        st.vessel_name,
-        st.vessel_type,
-        coalesce(st.vessel_type_group, 'inconnu') as vessel_type_group,
-        lp.flag_country,
-        st.destination,
+        l.mmsi,
+        l.imo,
+        l.vessel_name,
+        l.vessel_type,
+        coalesce(l.vessel_type_group, 'inconnu') as vessel_type_group,
+        l.flag_country,
+        l.destination,
         d.destination_locode,
         coalesce(d.destination_status, 'vide') as destination_status,
-        st.eta,
-        st.draught_m,
-        s.first_observed_at,
-        s.last_observed_at,
-        lp.latitude as last_latitude,
-        lp.longitude as last_longitude,
-        lp.sog_knots as last_sog_knots,
-        lp.zone_id as last_zone_id,
+        l.eta,
+        l.draught_m,
+        l.first_observed_at,
+        l.last_observed_at,
+        l.last_latitude,
+        l.last_longitude,
+        l.last_sog_knots,
+        l.last_zone_id,
         foc.flag_country is not null as is_flag_of_convenience,
         exists (
             select 1 from {{ ref('sanctioned_vessels') }} sv
-            where sv.imo = st.imo or sv.mmsi = s.mmsi
+            where sv.imo = l.imo or sv.mmsi = l.mmsi
         ) as is_sanctioned,
         coalesce(i.identity_issue_count, 0) as identity_issue_count
-    from seen s
-    left join last_position lp on lp.mmsi = s.mmsi
-    left join last_static st on st.mmsi = s.mmsi
-    left join {{ ref('int_destinations') }} d on d.destination = st.destination
-    left join {{ ref('flags_of_convenience') }} foc on foc.flag_country = lp.flag_country
-    left join identity i on i.mmsi = s.mmsi
+    from {{ ref('int_vessel_latest') }} l
+    left join {{ ref('int_destinations') }} d on d.destination = l.destination
+    left join {{ ref('flags_of_convenience') }} foc on foc.flag_country = l.flag_country
+    left join identity i on i.mmsi = l.mmsi
 )
 
 select
