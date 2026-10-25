@@ -20,6 +20,8 @@
     "heading_deg":{"type":["integer","null"],"minimum":0,"maximum":511},
     "vessel_type":{"type":["integer","null"],"minimum":0,"maximum":99},
     "destination":{"type":["string","null"],"maxLength":120},
-    "eta":{"type":["string","null"],"format":"date-time"}
+    "eta":{"type":["string","null"],"format":"date-time"},
+    "navigational_status":{"type":["integer","null"],"minimum":0,"maximum":14},
+    "draught_m":{"type":["number","null"],"exclusiveMinimum":0,"maximum":25.5}
   }
 }

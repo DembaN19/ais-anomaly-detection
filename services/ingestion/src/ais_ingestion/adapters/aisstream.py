@@ -24,6 +24,7 @@ SOG_UNAVAILABLE = 102.3
 COG_UNAVAILABLE = 360.0
 LAT_UNAVAILABLE = 91.0
 LON_UNAVAILABLE = 181.0
+NAV_STATUS_UNDEFINED = 15
 
 # aisstream time_utc looks like "2024-05-01 12:00:00.123456789 +0000 UTC" (nanoseconds).
 _TIME_RE = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})(?:\.(\d+))?")
@@ -40,6 +41,7 @@ class StaticInfo:
     vessel_type: int | None
     destination: str | None
     eta: dict[str, int] | None
+    draught_m: float | None
 
 
 def bounding_box_from_geojson(path: str | Path) -> BoundingBox:
@@ -236,6 +238,8 @@ class AISStreamProvider:
             vessel_type=vessel_type if 0 < vessel_type <= 99 else None,
             destination=_clean_text(body.get("Destination")),
             eta=body.get("Eta"),
+            # 0 means "not available" for the static draught.
+            draught_m=body.get("MaximumStaticDraught") or None,
         )
 
     def _to_position(self, meta: dict[str, Any], body: dict[str, Any]) -> AISPosition | None:
@@ -259,6 +263,8 @@ class AISStreamProvider:
         observed_at = parse_time_utc(meta.get("time_utc"))
         sog = body.get("Sog")
         cog = body.get("Cog")
+        # Class B reports carry no navigational status.
+        nav_status = body.get("NavigationalStatus")
         static = self._static.get(mmsi)
         try:
             return AISPosition(
@@ -275,6 +281,8 @@ class AISStreamProvider:
                 vessel_type=static.vessel_type if static else None,
                 destination=static.destination if static else None,
                 eta=resolve_eta(static.eta, observed_at) if static else None,
+                navigational_status=None if nav_status == NAV_STATUS_UNDEFINED else nav_status,
+                draught_m=static.draught_m if static else None,
             )
         except ValidationError as exc:
             logger.warning("aisstream_invalid_position", mmsi=mmsi, errors=exc.error_count())
