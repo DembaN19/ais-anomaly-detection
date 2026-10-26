@@ -151,10 +151,21 @@ complète. Le test a révélé et fait corriger trois cas : épisodes non qualif
 borne, saut consécutif (E4) perdu à la borne, borne journalière dépendante du fuseau de la
 session.
 
+**Couches et tags** : chaque dossier dbt porte un tag (`reference` pour les seeds, `silver`,
+`intermediate`, `detectors`, `marts`). Le DAG `ais_transformations` construit les couches dans cet
+ordre (`dbt run --select tag:<couche>`), et lance les tests de chaque couche en parallèle de la
+suivante.
+
+**Changement de structure** : `on_schema_change: append_new_columns`. Une table incrémentale
+construite par une version antérieure d'un modèle reçoit les nouvelles colonnes (NULL sur les
+lignes existantes) au lieu de faire échouer le run ; `ais_full_refresh` les remplit.
+
 **Règles d'exploitation** :
 
 - après une panne de la chaîne plus longue que la fenêtre, ou l'arrivée de données plus
   anciennes que la fenêtre : `dbt build --full-refresh` ;
+- après une mise à jour qui modifie la structure d'un modèle incrémental (nouvelles
+  colonnes) : DAG `ais_full_refresh`, pour remplir les colonnes des lignes existantes ;
 - après une modification des seuils (variables `c..`) : `dbt build --full-refresh`, sinon
   seule la fenêtre récente utilise les nouveaux seuils ;
 - après une modification de `sanctioned_vessels`, `fishing_authorizations`,

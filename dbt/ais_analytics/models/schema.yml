@@ -8,10 +8,6 @@ models:
         tests: [not_null, unique]
       - name: mmsi
         tests: [not_null]
-      - name: mid
-        tests:
-          - not_null
-          - mid_in_vessel_range
 
   - name: stg_vessel_position_events
     columns:
@@ -19,6 +15,10 @@ models:
         tests: [not_null, unique]
       - name: mmsi
         tests: [not_null]
+      - name: mid
+        tests:
+          - not_null
+          - mid_in_vessel_range
       - name: latitude
         tests: [not_null]
       - name: longitude
