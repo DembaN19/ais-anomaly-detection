@@ -24,10 +24,17 @@
   {{ return("DBT_INTERNAL_DEST." ~ column ~ " >= " ~ reprocess_start(align)) }}
 {%- endmacro %}
 
-{# Highest value of `column` already loaded in this model. #}
+{# Highest value of `column` already loaded in this model. A table built by an older version
+   of the model may not have the column yet (it is added after this query by
+   on_schema_change): everything is then reprocessed. #}
 {% macro watermark(column) -%}
+  {%- set existing = adapter.get_columns_in_relation(this) | map(attribute='name') | map('lower') | list -%}
+  {%- if column | lower in existing -%}
   (select coalesce(max({{ column }}), cast('1900-01-01 00:00:00+00' as timestamp with time zone))
    from {{ this }})
+  {%- else -%}
+  cast('1900-01-01 00:00:00+00' as timestamp with time zone)
+  {%- endif -%}
 {%- endmacro %}
 
 {# Incremental config of time-bucketed aggregates: the buckets of the rolling window are

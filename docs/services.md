@@ -235,7 +235,7 @@ pause, l'activer une fois dans l'interface.
 
 | DAG | Fréquence | Action | Sortie |
 |---|---|---|---|
-| `ais_transformations` | 5 min | `dbt seed` + `dbt run`, puis `dbt test` | tables `analytics.*` (onglet Analytique) |
+| `ais_transformations` | 5 min | `dbt seed`, puis par couche (tags dbt) `silver` → `intermediate` → `detectors` → `marts` : un `dbt run` par couche, ses tests en parallèle de la couche suivante | tables `analytics.*` (onglet Analytique) |
 | `ais_full_refresh` | manuel | `dbt build --full-refresh` | reconstruction complète (panne > 48 h, seuils, seeds ports) |
 | `ais_quality` | 5 min | `scripts/check_freshness.py` : dernière position < 120 s | tâche verte ou rouge |
 | `ais_ml_features` | 1 h | `scripts/build_features.py` | `features.vessel_recent_features` |
@@ -246,6 +246,8 @@ pause, l'activer une fois dans l'interface.
 ```bash
 docker compose logs --tail=40 airflow-scheduler airflow-dag-processor
 ```
+
+Un test en échec (tâche `test_<couche>` rouge) n'empêche pas les couches suivantes de se construire : le tableau de bord reste à jour, le test signale un problème de données.
 
 ### dbt (`dbt/ais_analytics/`)
 

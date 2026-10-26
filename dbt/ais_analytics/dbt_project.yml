@@ -13,16 +13,29 @@ models:
     +persist_docs:
       relation: true
       columns: true
+    # An incremental table built by an older version of a model gets the new columns added
+    # (NULL on existing rows) instead of failing; run ais_full_refresh to backfill them.
+    +on_schema_change: append_new_columns
+    # Layers, selected by tag in the Airflow DAG (ais_transformations), in this order:
+    # silver -> intermediate -> detectors -> marts.
+    silver:
+      +tags: ['silver']
     staging:
       +materialized: view
+      +tags: ['silver']
     intermediate:
       # Shared by several marts and detectors: computed once per run.
       +materialized: table
+      +tags: ['intermediate']
+      detectors:
+        +tags: ['detectors']
     marts:
       +materialized: table
+      +tags: ['marts']
 
 seeds:
   ais_analytics:
+    +tags: ['reference']
     mid_flags:
       +column_types: {mid: integer, flag_country: varchar(80)}
     flags_of_convenience:

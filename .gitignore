@@ -14,3 +14,5 @@ build/
 data/
 *.log
 logs/
+# dbt artifacts (one folder per Airflow task)
+dbt/ais_analytics/target/
