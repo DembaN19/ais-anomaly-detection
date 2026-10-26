@@ -179,5 +179,9 @@ session.
 ## 7. Exposition BI
 
 Toutes les tables sont dans le schéma `analytics` de la base `ais` (PostgreSQL), recalculées
-toutes les 5 min par le DAG Airflow `ais_transformations`. Grafana peut s'y connecter comme
-source PostgreSQL ; le profil dbt `snowflake` permet de les produire dans Snowflake.
+toutes les 5 min par le DAG Airflow `ais_transformations` (`dbt run` puis `dbt test`).
+
+- **Frontend** : l'onglet **Analytique** les consomme via l'API `/api/v1/analytics/*`
+  (lecture seule) et se rafraîchit chaque minute.
+- **Autres outils BI** : Grafana peut s'y connecter comme source PostgreSQL ; le profil dbt
+  `snowflake` permet de les produire dans Snowflake.
