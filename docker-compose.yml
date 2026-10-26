@@ -9,6 +9,8 @@ x-airflow-common: &airflow-common
     # Airflow 3: tasks report to the API server, authenticated with a JWT shared by all components.
     AIRFLOW__CORE__EXECUTION_API_SERVER_URL: http://airflow-api:8080/execution/
     AIRFLOW__API_AUTH__JWT_SECRET: ${AIRFLOW_JWT_SECRET:-ais-local-jwt-secret}
+    # Signs the log requests between the API server and the scheduler (task logs in the UI).
+    AIRFLOW__API__SECRET_KEY: ${AIRFLOW_SECRET_KEY:-ais-local-secret-key}
     # Simple auth manager (Airflow 3 default): fixed admin user, password set by api-server.sh.
     AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_USERS: ${AIRFLOW_ADMIN_USERNAME:-admin}:admin
     AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_PASSWORDS_FILE: /opt/airflow/simple_auth_manager_passwords.json
