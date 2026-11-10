@@ -20,6 +20,7 @@ x-airflow-common: &airflow-common
 
 services:
   kafka:
+    restart: unless-stopped
     image: apache/kafka:3.9.1
     hostname: kafka
     ports: ["9092:9092"]
@@ -36,6 +37,11 @@ services:
       KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
       KAFKA_NUM_PARTITIONS: 6
       KAFKA_LOG_RETENTION_HOURS: 72
+      # Persisted log dir: topics and consumer offsets survive `docker compose down`.
+      # The fixed cluster id keeps an existing volume valid across recreations.
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      CLUSTER_ID: 5L6g3nShT-eMCtK--X86sw
+    volumes: ["kafka_data:/var/lib/kafka/data"]
     healthcheck:
       test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 >/dev/null 2>&1"]
       interval: 10s
@@ -52,6 +58,7 @@ services:
        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic ais.positions.dlq.v1 --partitions 3 --replication-factor 1"
 
   postgres:
+    restart: unless-stopped
     image: postgis/postgis:16-3.4
     environment:
       POSTGRES_DB: ais
@@ -68,6 +75,7 @@ services:
       retries: 15
 
   redis:
+    restart: unless-stopped
     image: redis:7.4-alpine
     ports: ["6379:6379"]
     healthcheck:
@@ -77,15 +85,35 @@ services:
       retries: 10
 
   minio:
+    restart: unless-stopped
     image: elestio/minio:latest
     command: server /data --console-address ":9001"
     environment:
-      MINIO_ROOT_USER: minio
-      MINIO_ROOT_PASSWORD: minio-password-change-me
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minio}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minio-password-change-me}
     ports: ["9000:9000", "9001:9001"]
     volumes: ["minio_data:/data"]
+    healthcheck:
+      test: ["CMD", "curl", "-fs", "http://localhost:9000/minio/health/live"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+
+  # Creates the Bronze bucket; the bronze writer does not create buckets itself.
+  minio-init:
+    image: elestio/minio:latest
+    depends_on:
+      minio: {condition: service_healthy}
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minio}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minio-password-change-me}
+    entrypoint: ["/bin/sh", "-c"]
+    command: >-
+      "mc alias set local http://minio:9000 $${MINIO_ROOT_USER} $${MINIO_ROOT_PASSWORD} &&
+       mc mb --ignore-existing local/ais"
 
   api:
+    restart: unless-stopped
     build:
       context: .
       dockerfile: services/api/Dockerfile
@@ -96,6 +124,7 @@ services:
     ports: ["8000:8000"]
 
   ingestion:
+    restart: unless-stopped
     build:
       context: .
       dockerfile: services/ingestion/Dockerfile
@@ -105,6 +134,7 @@ services:
     command: ["python", "-m", "services.ingestion.src.ais_ingestion.main"]
 
   hot-state:
+    restart: unless-stopped
     build:
       context: .
       dockerfile: services/stream_processor/Dockerfile
@@ -116,16 +146,26 @@ services:
     command: ["python", "-m", "services.stream_processor.src.ais_processor.consumer"]
 
   bronze-writer:
+    restart: unless-stopped
     build:
       context: .
       dockerfile: services/stream_processor/Dockerfile
     env_file: [.env]
-    volumes: ["bronze_data:/data/bronze"]
+    # Bronze lands in MinIO; these override the .env so every checkout gets the same target.
+    environment:
+      STORAGE_BACKEND: minio
+      STORAGE_URI: s3://ais/bronze
+      S3_ENDPOINT_URL: http://minio:9000
+      AWS_ACCESS_KEY_ID: ${MINIO_ROOT_USER:-minio}
+      AWS_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:-minio-password-change-me}
+      AWS_REGION: us-east-1
     depends_on:
       kafka-init: {condition: service_completed_successfully}
+      minio-init: {condition: service_completed_successfully}
     command: ["python", "-m", "services.stream_processor.src.ais_processor.bronze_writer"]
 
   web:
+    restart: unless-stopped
     build:
       context: ./apps/web
       dockerfile: Dockerfile
@@ -136,6 +176,7 @@ services:
     ports: ["5173:80"]
 
   airflow-db:
+    restart: unless-stopped
     image: postgres:16-alpine
     environment:
       POSTGRES_DB: airflow
@@ -155,6 +196,7 @@ services:
     command: ["airflow", "db", "migrate"]
 
   airflow-api:
+    restart: unless-stopped
     <<: *airflow-common
     depends_on:
       airflow-init: {condition: service_completed_successfully}
@@ -164,6 +206,7 @@ services:
     ports: ["8080:8080"]
 
   airflow-scheduler:
+    restart: unless-stopped
     <<: *airflow-common
     depends_on:
       airflow-init: {condition: service_completed_successfully}
@@ -171,26 +214,29 @@ services:
 
   # Airflow 3 parses DAG files in a dedicated process; without it no DAG reaches the UI.
   airflow-dag-processor:
+    restart: unless-stopped
     <<: *airflow-common
     depends_on:
       airflow-init: {condition: service_completed_successfully}
     command: ["airflow", "dag-processor"]
 
   prometheus:
+    restart: unless-stopped
     image: prom/prometheus:v3.5.0
     ports: ["9090:9090"]
     volumes:
       - ./infra/monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
 
   grafana:
+    restart: unless-stopped
     image: grafana/grafana:12.1.1
     ports: ["3000:3000"]
     depends_on: [prometheus]
     volumes: ["grafana_data:/var/lib/grafana"]
 
 volumes:
+  kafka_data:
   postgres_data:
   minio_data:
-  bronze_data:
   airflow_db_data:
   grafana_data:
