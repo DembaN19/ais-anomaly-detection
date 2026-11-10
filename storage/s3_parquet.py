@@ -3,11 +3,11 @@ from __future__ import annotations
 import os
 from collections.abc import Sequence
 
-import pyarrow as pa
 import pyarrow.parquet as pq
 from pyarrow import fs
 
 from libs.ais_common.schemas import AISPosition
+from storage.arrow_table import to_arrow_table
 
 
 class S3ParquetStore:
@@ -31,6 +31,6 @@ class S3ParquetStore:
             f"{self.bucket}/{self.prefix}/year={dt:%Y}/month={dt:%m}/day={dt:%d}/hour={dt:%H}"
             f"/part-{event.event_id}.parquet"
         )
-        table = pa.Table.from_pylist([e.model_dump(mode="python") for e in events])
+        table = to_arrow_table(events)
         with self.fs.open_output_stream(path) as sink:
             pq.write_table(table, sink, compression="zstd")
