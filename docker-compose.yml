@@ -1,3 +1,7 @@
+# Display timezone (logs, Airflow, Grafana, psql). Data stays in UTC: Kafka, Bronze partitions,
+# Postgres sessions and dbt daily buckets are unaffected.
+x-timezone: &timezone ${AIS_TIMEZONE:-Europe/Paris}
+
 x-airflow-common: &airflow-common
   image: ais-airflow:local
   build: {context: ., dockerfile: docker/airflow/Dockerfile}
@@ -6,6 +10,10 @@ x-airflow-common: &airflow-common
     AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@airflow-db:5432/airflow
     AIRFLOW__CORE__EXECUTOR: LocalExecutor
     AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+    TZ: *timezone
+    # Naive DAG dates and the UI default are read in this timezone; schedules here are */5 and
+    # hourly, so they fire at the same instants as in UTC.
+    AIRFLOW__CORE__DEFAULT_TIMEZONE: *timezone
     # Airflow 3: tasks report to the API server, authenticated with a JWT shared by all components.
     AIRFLOW__CORE__EXECUTION_API_SERVER_URL: http://airflow-api:8080/execution/
     AIRFLOW__API_AUTH__JWT_SECRET: ${AIRFLOW_JWT_SECRET:-ais-local-jwt-secret}
@@ -41,6 +49,7 @@ services:
       # The fixed cluster id keeps an existing volume valid across recreations.
       KAFKA_LOG_DIRS: /var/lib/kafka/data
       CLUSTER_ID: 5L6g3nShT-eMCtK--X86sw
+      TZ: *timezone
     volumes: ["kafka_data:/var/lib/kafka/data"]
     healthcheck:
       test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 >/dev/null 2>&1"]
@@ -64,6 +73,10 @@ services:
       POSTGRES_DB: ais
       POSTGRES_USER: ais
       POSTGRES_PASSWORD: ais
+      # psql inside this container shows Paris time; app and dbt sessions keep the UTC default.
+      PGTZ: *timezone
+    # timezone stays UTC explicitly: dbt `cast(... as date)` buckets must not depend on initdb.
+    command: ["postgres", "-c", "timezone=UTC", "-c", "log_timezone=${AIS_TIMEZONE:-Europe/Paris}"]
     ports: ["5432:5432"]
     volumes:
       - postgres_data:/var/lib/postgresql/data
@@ -77,6 +90,8 @@ services:
   redis:
     restart: unless-stopped
     image: redis:7.4-alpine
+    environment:
+      TZ: *timezone
     ports: ["6379:6379"]
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
@@ -118,6 +133,8 @@ services:
       context: .
       dockerfile: services/api/Dockerfile
     env_file: [.env]
+    environment:
+      TZ: *timezone
     depends_on:
       postgres: {condition: service_healthy}
       redis: {condition: service_healthy}
@@ -129,6 +146,8 @@ services:
       context: .
       dockerfile: services/ingestion/Dockerfile
     env_file: [.env]
+    environment:
+      TZ: *timezone
     depends_on:
       kafka-init: {condition: service_completed_successfully}
     command: ["python", "-m", "services.ingestion.src.ais_ingestion.main"]
@@ -143,6 +162,8 @@ services:
       kafka-init: {condition: service_completed_successfully}
       postgres: {condition: service_healthy}
       redis: {condition: service_healthy}
+    environment:
+      TZ: *timezone
     command: ["python", "-m", "services.stream_processor.src.ais_processor.consumer"]
 
   bronze-writer:
@@ -159,6 +180,7 @@ services:
       AWS_ACCESS_KEY_ID: ${MINIO_ROOT_USER:-minio}
       AWS_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:-minio-password-change-me}
       AWS_REGION: us-east-1
+      TZ: *timezone
     depends_on:
       kafka-init: {condition: service_completed_successfully}
       minio-init: {condition: service_completed_successfully}
@@ -173,6 +195,8 @@ services:
         VITE_API_URL: http://localhost:8000
         VITE_WS_URL: ws://localhost:8000/ws/ais
     depends_on: [api]
+    environment:
+      TZ: *timezone
     ports: ["5173:80"]
 
   airflow-db:
@@ -223,6 +247,8 @@ services:
   prometheus:
     restart: unless-stopped
     image: prom/prometheus:v3.5.0
+    environment:
+      TZ: *timezone
     ports: ["9090:9090"]
     volumes:
       - ./infra/monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
@@ -230,6 +256,10 @@ services:
   grafana:
     restart: unless-stopped
     image: grafana/grafana:12.1.1
+    environment:
+      TZ: *timezone
+      # Dashboards default to Paris time instead of the viewer's browser timezone.
+      GF_DATE_FORMATS_DEFAULT_TIMEZONE: *timezone
     ports: ["3000:3000"]
     depends_on: [prometheus]
     volumes: ["grafana_data:/var/lib/grafana"]

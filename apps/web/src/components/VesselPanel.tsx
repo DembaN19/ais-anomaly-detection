@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { getVesselProfile } from '../analytics/api';
-import { ACTIVITY_LABELS, fmtDateTime, fmtDecimal } from '../analytics/format';
+import { ACTIVITY_LABELS, fmtDateTime, fmtDateTimeSeconds, fmtDecimal } from '../analytics/format';
 import { RiskBadge } from '../analytics/components/Status';
 import type { VesselProfile } from '../analytics/types';
 import { useAISStore } from '../store';
@@ -30,7 +30,7 @@ export function VesselPanel() {
       <dt>Destination</dt><dd>{vessel.destination ?? '—'}</dd>
       <dt>Vitesse</dt><dd>{vessel.sog_knots?.toFixed(1) ?? '—'} kn</dd>
       <dt>Position</dt><dd>{vessel.latitude.toFixed(4)}, {vessel.longitude.toFixed(4)}</dd>
-      <dt>Observé</dt><dd>{new Date(vessel.observed_at).toLocaleString('fr-FR')}</dd>
+      <dt>Observé</dt><dd>{fmtDateTimeSeconds(vessel.observed_at)}</dd>
     </dl>
     {profile && <>
       <h3>Risque</h3>
