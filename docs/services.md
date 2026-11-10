@@ -7,7 +7,7 @@ et comment le vérifier. Toutes les commandes se lancent **depuis la racine du r
 ## Vue d'ensemble
 
 ```
-                     ┌──────────── bronze-writer ──► Parquet (/data/bronze)
+                     ┌──────────── bronze-writer ──► Parquet (MinIO s3://ais/bronze)
 aisstream / fixture  │
    └─► ingestion ─► Kafka ── hot-state ──► PostgreSQL (serving.*) ──► api ──► web (carte)
                      │            └──────► Redis pub/sub ───────────► api /ws/ais
@@ -34,10 +34,14 @@ Il y a deux chemins distincts :
 | `redis` | 6379 | temps réel |
 | `api` | 8000 | temps réel |
 | `web` | 5173 | temps réel |
-| `minio` | 9000, 9001 | stockage (optionnel) |
+| `minio` | 9000, 9001 | stockage Bronze (S3) |
 | `airflow-*` | 8080 | batch |
 | `prometheus` | 9090 | supervision |
 | `grafana` | 3000 | supervision |
+
+Tous les services qui tournent en continu ont `restart: unless-stopped` : un service qui plante est
+relancé automatiquement (pas après un `docker compose stop` explicite). Les services `*-init`
+s'exécutent une fois puis s'arrêtent.
 
 ---
 
@@ -83,7 +87,8 @@ topics puis s'arrête : un statut `exited (0)` est normal.
 | `ais.positions.v1` | 6 | positions valides publiées par l'ingestion, clé = MMSI |
 | `ais.positions.dlq.v1` | 3 | messages que `hot-state` n'a pas réussi à traiter (header `error`) |
 
-La rétention est de 72 h.
+La rétention est de 72 h. Les données (topics, offsets des consumer groups) sont dans le volume
+`kafka_data` : un `docker compose down` ne perd pas les messages encore non consommés.
 
 ```bash
 docker compose exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list
@@ -121,12 +126,13 @@ en Parquet. C'est la couche **Bronze**, rejouable, indépendante de PostgreSQL. 
 de 250 positions ou toutes les 5 s.
 Code : `services/stream_processor/src/ais_processor/bronze_writer.py`, `storage/`.
 
-**Ce qu'on doit trouver** : avec `STORAGE_BACKEND=local`, des fichiers
-`/data/bronze/year=YYYY/month=MM/day=DD/hour=HH/part-<uuid>.parquet` dans le volume
-`bronze_data`.
+**Ce qu'on doit trouver** : dans MinIO, des objets
+`ais/bronze/year=YYYY/month=MM/day=DD/hour=HH/part-<uuid>.parquet` (bucket `ais`, visible dans
+la console http://localhost:9001). Le `docker-compose.yml` impose `STORAGE_BACKEND=minio` pour ce
+service ; `STORAGE_BACKEND=local` reste possible hors Docker (dossier `STORAGE_URI`).
 
 ```bash
-docker compose exec bronze-writer find /data/bronze -name '*.parquet' | head
+docker compose exec minio sh -c 'mc alias set local http://localhost:9000 "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD" >/dev/null && mc ls --recursive local/ais/bronze | head'
 ```
 
 ### `postgres` (PostGIS)
@@ -204,13 +210,15 @@ L'onglet affiche un message tant que le DAG `ais_transformations` n'a pas tourn�
 
 ---
 
-## Stockage objet (optionnel)
+## Stockage objet
 
 ### `minio`
 
-**Rôle** : stockage compatible S3 pour la couche Bronze en mode `STORAGE_BACKEND=s3` ou `minio`.
-Avec la configuration par défaut (`STORAGE_BACKEND=local`), **il n'est pas utilisé**. Console :
-http://localhost:9001 (identifiants dans `docker-compose.yml`, à changer hors local).
+**Rôle** : stockage compatible S3 de la couche Bronze. Le service `minio-init` crée le bucket
+`ais` au démarrage (le bronze writer ne crée pas de bucket). Console : http://localhost:9001,
+identifiants `MINIO_ROOT_USER` / `MINIO_ROOT_PASSWORD` (`minio` / `minio-password-change-me` par
+défaut, à changer hors local) ; le bronze writer les reçoit comme `AWS_ACCESS_KEY_ID` /
+`AWS_SECRET_ACCESS_KEY`.
 
 ---
 
