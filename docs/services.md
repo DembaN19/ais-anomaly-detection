@@ -43,6 +43,13 @@ Tous les services qui tournent en continu ont `restart: unless-stopped` : un ser
 relancé automatiquement (pas après un `docker compose stop` explicite). Les services `*-init`
 s'exécutent une fois puis s'arrêtent.
 
+**Fuseau horaire** : les données sont stockées et calculées en **UTC** (Kafka, partitions Bronze,
+sessions PostgreSQL, agrégats journaliers dbt). Seul l'affichage est en **Europe/Paris**
+(variable `AIS_TIMEZONE` pour changer) : horodatage des logs avec décalage explicite
+(`2026-11-10T10:31:14.565+01:00`), Airflow (`default_timezone`), Grafana, `psql` dans le
+conteneur `postgres` (`PGTZ`) et l'interface web, qui affiche l'heure de Paris quel que soit le
+fuseau du navigateur. Les partitions Bronze `hour=HH` sont donc en heure UTC.
+
 ---
 
 ## Chemin temps réel

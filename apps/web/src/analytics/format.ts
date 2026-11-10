@@ -56,7 +56,16 @@ export function fmtAge(seconds: number | null | undefined): string {
   return fmtDuration(seconds / 60);
 }
 
+// The API serves UTC instants; they are always shown in Paris time, whatever the viewer's timezone.
+export const TIME_ZONE = 'Europe/Paris';
+
 export const fmtDateTime = (iso: string | null) =>
-  iso ? new Date(iso).toLocaleString('fr-FR', { dateStyle: 'short', timeStyle: 'short' }) : '—';
+  iso
+    ? new Date(iso).toLocaleString('fr-FR', { dateStyle: 'short', timeStyle: 'short', timeZone: TIME_ZONE })
+    : '—';
+export const fmtDateTimeSeconds = (iso: string | null) =>
+  iso ? new Date(iso).toLocaleString('fr-FR', { timeZone: TIME_ZONE }) : '—';
 export const fmtHour = (iso: string) =>
-  new Date(iso).toLocaleString('fr-FR', { day: '2-digit', hour: '2-digit', minute: '2-digit' });
+  new Date(iso).toLocaleString('fr-FR', {
+    day: '2-digit', hour: '2-digit', minute: '2-digit', timeZone: TIME_ZONE,
+  });
