@@ -43,6 +43,14 @@ export type RiskScore = {
   contributing_kpis: string | null;
 };
 
+/** Active vessels (last 24 h) whose last position lies in a catalog zone. */
+export type ZoneVessels = {
+  zone_id: string;
+  name: string;
+  kind: 'operational' | 'business' | 'eez';
+  active_vessels: number;
+};
+
 export type ZoneTraffic = {
   observed_hour: string;
   zone_id: string;

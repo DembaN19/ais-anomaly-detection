@@ -1,6 +1,6 @@
 import type {
   ActiveVessels, AnomalyEvent, DashboardSummary, Destination, EtaRow, FeedQuality, PortTraffic,
-  RiskScore, VesselProfile, ZoneTraffic,
+  RiskScore, VesselProfile, ZoneTraffic, ZoneVessels,
 } from './types';
 
 const API_URL = import.meta.env.VITE_API_URL ?? 'http://localhost:8000';
@@ -23,6 +23,7 @@ const items = <T>(path: string) => get<{ items: T[] }>(path).then(body => body.i
 export type AnalyticsData = {
   summary: DashboardSummary;
   traffic: ZoneTraffic[];
+  zoneVessels: ZoneVessels[];
   activeVessels: ActiveVessels[];
   risks: RiskScore[];
   anomalies: AnomalyEvent[];
@@ -45,10 +46,11 @@ export function withZone(path: string, zoneId: string | null): string {
 export async function getAnalytics(hours: number, zoneId: string | null = null): Promise<AnalyticsData> {
   const days = Math.max(1, Math.ceil(hours / 24));
   const z = (path: string) => withZone(path, zoneId);
-  const [summary, traffic, activeVessels, risks, anomalies, portTraffic, destinations, eta, feed] =
+  const [summary, traffic, zoneVessels, activeVessels, risks, anomalies, portTraffic, destinations, eta, feed] =
     await Promise.all([
       get<DashboardSummary>(z('/dashboard')),
       items<ZoneTraffic>(z(`/traffic?hours=${hours}`)),
+      items<ZoneVessels>(z('/zone-vessels?window=24h')),
       items<ActiveVessels>(z('/active-vessels?window=24h')),
       items<RiskScore>(z('/risk-scores?limit=50')),
       items<AnomalyEvent>(z(`/anomalies?hours=${hours}&limit=300`)),
@@ -57,7 +59,7 @@ export async function getAnalytics(hours: number, zoneId: string | null = null):
       items<EtaRow>(z('/eta?limit=200')),
       items<FeedQuality>(`/feed-quality?hours=${hours}`),
     ]);
-  return { summary, traffic, activeVessels, risks, anomalies, portTraffic, destinations, eta, feed };
+  return { summary, traffic, zoneVessels, activeVessels, risks, anomalies, portTraffic, destinations, eta, feed };
 }
 
 export const getVesselProfile = (mmsi: number) => get<VesselProfile>(`/vessels/${mmsi}`);

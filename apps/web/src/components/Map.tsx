@@ -57,16 +57,22 @@ export function AISMap({ vessels, zone }: { vessels: Vessel[]; zone: ZoneFeature
     }
   }, [vessels, select]);
 
-  // Outline the selected zone and frame it.
+  // Frame the selected zone right away: the camera does not need the style, whereas 'load'
+  // waits for every basemap tile and glyph (seconds on a slow tile server), during which the
+  // map would stay on its initial view, possibly away from every vessel.
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !zone) return;
+    const [west, south, east, north] = zone.properties.bbox;
+    map.fitBounds([[west, south], [east, north]], { padding: 40, maxZoom: 8 });
+  }, [zone]);
+
+  // Outline the selected zone once its layer exists.
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !styleReady) return;
     const data = zone ? (zone as unknown as GeoJSONSourceSpecification['data']) : NO_ZONE;
     (map.getSource('zone') as GeoJSONSource).setData(data);
-    if (zone) {
-      const [west, south, east, north] = zone.properties.bbox;
-      map.fitBounds([[west, south], [east, north]], { padding: 40, maxZoom: 8 });
-    }
   }, [zone, styleReady]);
 
   // Center on the selected vessel (e.g. picked from the analytics dashboard).
