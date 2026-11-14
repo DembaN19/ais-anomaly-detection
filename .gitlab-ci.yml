@@ -8,9 +8,23 @@ variables:
 # Same deps for lint and test: one shared wheel cache, invalidated when deps change.
 .pip-cache: &pip-cache
   key:
-    files: [pyproject.toml]
+    files: [pyproject.toml, requirements.txt]
     prefix: pip
   paths: [.cache/pip]
+
+# The service images install requirements.txt, and Docker reuses the pip layer until
+# that file changes: a stale export would ship images without a newly added dep.
+requirements-check:
+  image: ghcr.io/astral-sh/uv:0.13.5-python3.11-trixie-slim
+  stage: lint
+  rules:
+    - changes:
+        paths: [pyproject.toml, uv.lock, requirements.txt]
+        compare_to: refs/heads/main
+  script:
+    - uv lock --check
+    - uv export -q --frozen --no-dev --no-emit-project --no-hashes --no-header -o /tmp/requirements.txt
+    - diff -u requirements.txt /tmp/requirements.txt || (echo "requirements.txt is stale, run make requirements" && exit 1)
 
 python-lint:
   image: python:3.11-slim
