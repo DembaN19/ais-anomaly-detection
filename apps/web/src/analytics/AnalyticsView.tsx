@@ -46,6 +46,7 @@ export function AnalyticsView({ zone, onSelectVessel }: Props) {
   }, [load]);
 
   const derived = useMemo(() => data && {
+    byZone: data.zoneVessels.slice(0, 12).map(z => ({ label: z.name, value: z.active_vessels })),
     byType: topBars(data.activeVessels, r => typeGroupLabel(r.vessel_type_group), r => r.active_vessels, 8),
     byFlag: topBars(data.activeVessels, r => r.flag_country, r => r.active_vessels, 8),
     ports: topBars(data.portTraffic, r => r.port_name ?? r.port_locode, r => r.arrivals, 8),
@@ -89,6 +90,12 @@ export function AnalyticsView({ zone, onSelectVessel }: Props) {
         <h2>Navires actifs par zone</h2>
         <p className="sub">Nombre de navires distincts par heure (S03)</p>
         <ZoneTrafficChart rows={data.traffic} zone={chartZone} />
+      </article>
+
+      <article className="panel-card wide">
+        <h2>Navires par zone</h2>
+        <p className="sub">{zone ? `Zones incluses dans ${zone.properties.name}` : 'Toutes les zones du catalogue'} · navires actifs sur 24 h, une zone qui en recoupe une autre compte aussi ses navires</p>
+        <BarList bars={derived.byZone} empty="Aucun navire actif dans une zone du catalogue." />
       </article>
 
       <article className="panel-card wide">

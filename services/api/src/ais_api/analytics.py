@@ -10,12 +10,15 @@ from dim_vessel for a zone.
 from __future__ import annotations
 
 import json
+from collections import Counter
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from functools import cache
 from typing import Any, Literal
 
+import shapely
 from fastapi import APIRouter, Depends, HTTPException, Query
+from shapely import STRtree
 from shapely.geometry import shape
 from sqlalchemy import text
 from sqlalchemy.exc import ProgrammingError
@@ -96,6 +99,70 @@ def _zone_scope(geo_dir: str, zone_id: str) -> ZoneScope | None:
         geojson=json.dumps(feature["geometry"]),
         bbox=(xmin, ymin, xmax, ymax),
     )
+
+
+@dataclass(frozen=True)
+class ZoneIndex:
+    """Spatial index of the zone catalog, to place many points at once.
+
+    Attributes:
+        ids: Zone ids, in the order of the tree geometries.
+        tree: STRtree over the zone geometries.
+    """
+
+    ids: tuple[str, ...]
+    tree: STRtree
+
+
+@cache
+def _zone_index(geo_dir: str) -> ZoneIndex:
+    """Build the spatial index of a zone catalog, once per directory.
+
+    Args:
+        geo_dir: Directory of the zone catalog.
+
+    Returns:
+        The index.
+    """
+    features = load_catalog(geo_dir).features
+    geometries = [shape(feature["geometry"]) for feature in features.values()]
+    return ZoneIndex(ids=tuple(features), tree=STRtree(geometries))
+
+
+def count_vessels_by_zone(
+    geo_dir: str, positions: list[tuple[float, float]], exclude: str | None = None
+) -> list[dict[str, Any]]:
+    """Count the vessels whose position lies in each zone of the catalog.
+
+    Zones overlap (an EEZ inside the operational area), so a vessel counts in every zone
+    that contains it. Done in Python: binding the ~300 catalog polygons to PostGIS on every
+    call would cost more than testing a few hundred points against an in-memory index.
+
+    Args:
+        geo_dir: Directory of the zone catalog.
+        positions: (longitude, latitude) of each vessel.
+        exclude: Zone left out of the result (the zone the request is filtered on).
+
+    Returns:
+        zone_id, name, kind and active_vessels of each non-empty zone, busiest first.
+    """
+    if not positions:
+        return []
+    index = _zone_index(geo_dir)
+    _, zone_positions = index.tree.query(shapely.points(positions), predicate="intersects")
+    counts = Counter(index.ids[i] for i in zone_positions)
+    counts.pop(exclude, None)
+    features = load_catalog(geo_dir).features
+    items = [
+        {
+            "zone_id": zone_id,
+            "name": features[zone_id]["properties"].get("name", zone_id),
+            "kind": features[zone_id]["properties"]["kind"],
+            "active_vessels": count,
+        }
+        for zone_id, count in counts.items()
+    ]
+    return sorted(items, key=lambda item: (-item["active_vessels"], item["name"]))
 
 
 def in_zone(lon: str, lat: str) -> str:
@@ -320,6 +387,21 @@ def build_router(
             )
         return {"items": items}
 
+    @router.get("/zone-vessels")
+    async def zone_vessels(
+        window: ActiveWindow = "24h",
+        zone: ZoneScope | None = Depends(zone_scope),
+        session: AsyncSession = Depends(get_session),
+    ) -> dict[str, Any]:
+        """Navires actifs par zone du catalogue, d'après leur dernière position."""
+        rows = await fetch(
+            session,
+            ZONE_VESSEL_POSITIONS_SQL,
+            {"window_minutes": ACTIVE_WINDOW_MINUTES[window], **zone_params(zone)},
+        )
+        positions = [(row["longitude"], row["latitude"]) for row in rows]
+        return {"items": count_vessels_by_zone(geo_dir, positions, zone.id if zone else None)}
+
     @router.get("/speed")
     async def speed(
         hours: int = Query(24, ge=1, le=24 * 90), session: AsyncSession = Depends(get_session)
@@ -492,6 +574,16 @@ where v.last_observed_at >= now() - make_interval(mins => :window_minutes)
   and {in_zone("v.last_longitude", "v.last_latitude")}
 group by 1, 2, 3
 order by active_vessels desc
+"""
+
+# Last position of the active vessels, placed in the catalog zones by count_vessels_by_zone.
+ZONE_VESSEL_POSITIONS_SQL = f"""
+select v.last_longitude as longitude, v.last_latitude as latitude
+from {{s}}.dim_vessel v
+where v.last_observed_at >= now() - make_interval(mins => :window_minutes)
+  and v.last_longitude is not null
+  and v.last_latitude is not null
+  and {in_zone("v.last_longitude", "v.last_latitude")}
 """
 
 SPEED_SQL = """
