@@ -230,3 +230,88 @@ def test_legacy_anomalies_endpoint_reads_dbt_events(
 
     # Then it reads the dbt anomaly events instead of recomputing speed jumps
     assert "analytics.fct_anomaly_events" in session.calls[0][0]
+
+
+def _zone_counts(response: Any) -> dict[str, int]:
+    """Map zone id to vessel count in a /zone-vessels response.
+
+    Args:
+        response: Response of the endpoint.
+
+    Returns:
+        Vessel count by zone id.
+    """
+    return {item["zone_id"]: item["active_vessels"] for item in response.json()["items"]}
+
+
+def test_zone_vessels_counts_each_vessel_in_every_zone_containing_it(
+    session: _FakeSession, client: TestClient
+) -> None:
+    # Given two vessels in the Red Sea, one off Djibouti and one in the open ocean
+    session.rows = [
+        {"longitude": 38.0, "latitude": 22.0},
+        {"longitude": 38.0, "latitude": 22.0},
+        {"longitude": 43.2, "latitude": 11.6},
+        {"longitude": 0.0, "latitude": -60.0},
+    ]
+
+    # When counting the vessels by zone
+    response = client.get("/api/v1/analytics/zone-vessels")
+
+    # Then overlapping zones each count the vessel, empty zones are left out
+    assert response.status_code == 200
+    counts = _zone_counts(response)
+    assert counts["hoa-operational-area"] == 3
+    assert counts["red-sea"] == 2
+    assert counts["djibouti-approaches"] == 1
+    assert "eez-5677" not in counts  # French EEZ
+
+
+def test_zone_vessels_are_sorted_by_count_with_zone_name_and_kind(
+    session: _FakeSession, client: TestClient
+) -> None:
+    # Given two vessels in the Red Sea and one off Djibouti
+    session.rows = [
+        {"longitude": 43.2, "latitude": 11.6},
+        {"longitude": 38.0, "latitude": 22.0},
+        {"longitude": 38.0, "latitude": 22.0},
+    ]
+
+    # When counting the vessels by zone
+    items = client.get("/api/v1/analytics/zone-vessels").json()["items"]
+
+    # Then the busiest zone comes first, labelled for display
+    assert items[0] == {
+        "zone_id": "hoa-operational-area",
+        "name": "Horn of Africa Operational Area",
+        "kind": "operational",
+        "active_vessels": 3,
+    }
+    assert [i["active_vessels"] for i in items] == sorted(
+        (i["active_vessels"] for i in items), reverse=True
+    )
+
+
+def test_zone_vessels_of_a_zone_filter_positions_and_omit_the_zone_itself(
+    session: _FakeSession, client: TestClient
+) -> None:
+    # Given a vessel off Djibouti
+    session.rows = [{"longitude": 43.2, "latitude": 11.6}]
+
+    # When counting by zone within the operational area
+    response = client.get("/api/v1/analytics/zone-vessels?zone=hoa-operational-area")
+
+    # Then positions are filtered by PostGIS and the selected zone is not repeated as a bar
+    sql, params = session.calls[0]
+    assert "analytics.dim_vessel" in sql
+    assert json.loads(params["zone_geom"])["type"] == "Polygon"
+    counts = _zone_counts(response)
+    assert "hoa-operational-area" not in counts
+    assert counts["gulf-of-aden"] == 1
+
+
+def test_zone_vessels_without_active_vessel_is_empty(
+    session: _FakeSession, client: TestClient
+) -> None:
+    # Given no vessel seen in the window / When counting / Then no zone is listed
+    assert client.get("/api/v1/analytics/zone-vessels").json() == {"items": []}
