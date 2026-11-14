@@ -207,6 +207,14 @@ Existant : ⬜ `scripts/smoke_test.py` est cité dans `docs/issues/issue-mapping
 - [ ] Scénario : AIS → Kafka → traitement → API → carte → anomalie/prédiction
 - [ ] Script smoke test + runbook de démo
 
+### [ ] #38 — Zones mondiales (ZEE) filtrables + stockage froid Bronze > 24 h
+Branche `38-zones-monde-stockage-froid`.
+- [x] `scripts/build_world_eez.py` → `config/geo/world_eez.geojson` (285 ZEE, 3,1 Mo, géométries valides)
+- [x] API `GET /api/v1/zones`, `/zones/{id}` ; front : sélecteur de zone, contour + cadrage, filtre des navires
+- [x] Filtre de zone aussi sur l'onglet Analytique (paramètre `zone` des `/api/v1/analytics/*`, PostGIS)
+- [x] `storage/cold_tier.py` (zstd 19, une partition = un fichier, idempotent) + DAG `ais_bronze_cold_storage` (1/jour)
+- [ ] MR mergée
+
 ---
 
 ## Journal
@@ -216,3 +224,5 @@ Existant : ⬜ `scripts/smoke_test.py` est cité dans `docs/issues/issue-mapping
 | 2026-10-25 | CI | `fix/ci-ruff-lint` | Lint ruff corrigé + `vite-env.d.ts` ; tous les jobs verts en local |
 | 2026-10-25 | #34 | `fix/ci-ruff-lint` | `.env.example` retiré du repo ; README adapté |
 | 2026-10-25 | #20 | `fix/ci-ruff-lint` | `sqlalchemy[asyncio]` (greenlet) + test d'import des services + `uv.lock` |
+| 2026-11-13 | #38 | `38-zones-monde-stockage-froid` | ZEE mondiales filtrables + stockage froid ; ruff, pytest (73), build front, images api/airflow OK en local |
+| 2026-11-14 | #38 | `38-zones-monde-stockage-froid` | Filtre de zone sur l'analytique (API `zone` + PostGIS) ; requêtes vérifiées sur la base locale ; ruff, pytest (85) |

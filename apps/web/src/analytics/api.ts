@@ -32,19 +32,29 @@ export type AnalyticsData = {
   feed: FeedQuality[];
 };
 
-/** Everything the dashboard shows, for one period, fetched in parallel. */
-export async function getAnalytics(hours: number): Promise<AnalyticsData> {
+/** Appends the zone filter to an analytics path (no zone = whole world). */
+export function withZone(path: string, zoneId: string | null): string {
+  if (!zoneId) return path;
+  return `${path}${path.includes('?') ? '&' : '?'}zone=${encodeURIComponent(zoneId)}`;
+}
+
+/**
+ * Everything the dashboard shows, for one period and zone, fetched in parallel. Feed quality
+ * describes the whole stream and is never filtered by zone.
+ */
+export async function getAnalytics(hours: number, zoneId: string | null = null): Promise<AnalyticsData> {
   const days = Math.max(1, Math.ceil(hours / 24));
+  const z = (path: string) => withZone(path, zoneId);
   const [summary, traffic, activeVessels, risks, anomalies, portTraffic, destinations, eta, feed] =
     await Promise.all([
-      get<DashboardSummary>('/dashboard'),
-      items<ZoneTraffic>(`/traffic?hours=${hours}`),
-      items<ActiveVessels>('/active-vessels?window=24h'),
-      items<RiskScore>('/risk-scores?limit=50'),
-      items<AnomalyEvent>(`/anomalies?hours=${hours}&limit=300`),
-      items<PortTraffic>(`/port-traffic?days=${days}`),
-      items<Destination>('/destinations'),
-      items<EtaRow>('/eta?limit=200'),
+      get<DashboardSummary>(z('/dashboard')),
+      items<ZoneTraffic>(z(`/traffic?hours=${hours}`)),
+      items<ActiveVessels>(z('/active-vessels?window=24h')),
+      items<RiskScore>(z('/risk-scores?limit=50')),
+      items<AnomalyEvent>(z(`/anomalies?hours=${hours}&limit=300`)),
+      items<PortTraffic>(z(`/port-traffic?days=${days}`)),
+      items<Destination>(z('/destinations')),
+      items<EtaRow>(z('/eta?limit=200')),
       items<FeedQuality>(`/feed-quality?hours=${hours}`),
     ]);
   return { summary, traffic, activeVessels, risks, anomalies, portTraffic, destinations, eta, feed };

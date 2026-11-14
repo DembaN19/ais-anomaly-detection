@@ -1,15 +1,18 @@
-import { useEffect, useRef } from 'react';
-import maplibregl, { Marker } from 'maplibre-gl';
+import { useEffect, useRef, useState } from 'react';
+import maplibregl, { Marker, type GeoJSONSource, type GeoJSONSourceSpecification } from 'maplibre-gl';
 import 'maplibre-gl/dist/maplibre-gl.css';
-import type { Vessel } from '../domain';
+import type { Vessel, ZoneFeature } from '../domain';
 import { useAISStore } from '../store';
 
-export function AISMap({ vessels }: { vessels: Vessel[] }) {
+const NO_ZONE: GeoJSONSourceSpecification['data'] = { type: 'FeatureCollection', features: [] };
+
+export function AISMap({ vessels, zone }: { vessels: Vessel[]; zone: ZoneFeature | null }) {
   const ref = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<maplibregl.Map | null>(null);
   const markers = useRef<Map<number, Marker>>(new Map());
   const select = useAISStore(s => s.select);
   const selectedMmsi = useAISStore(s => s.selectedMmsi);
+  const [styleReady, setStyleReady] = useState(false);
 
   useEffect(() => {
     if (!ref.current || mapRef.current) return;
@@ -20,6 +23,12 @@ export function AISMap({ vessels }: { vessels: Vessel[] }) {
       zoom: 5,
     });
     map.addControl(new maplibregl.NavigationControl(), 'top-right');
+    map.on('load', () => {
+      map.addSource('zone', { type: 'geojson', data: NO_ZONE });
+      map.addLayer({ id: 'zone-fill', type: 'fill', source: 'zone', paint: { 'fill-color': '#2a78d6', 'fill-opacity': 0.08 } });
+      map.addLayer({ id: 'zone-line', type: 'line', source: 'zone', paint: { 'line-color': '#2a78d6', 'line-width': 1.5 } });
+      setStyleReady(true);
+    });
     mapRef.current = map;
     return () => map.remove();
   }, []);
@@ -47,6 +56,18 @@ export function AISMap({ vessels }: { vessels: Vessel[] }) {
       if (!seen.has(mmsi)) { marker.remove(); markers.current.delete(mmsi); }
     }
   }, [vessels, select]);
+
+  // Outline the selected zone and frame it.
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !styleReady) return;
+    const data = zone ? (zone as unknown as GeoJSONSourceSpecification['data']) : NO_ZONE;
+    (map.getSource('zone') as GeoJSONSource).setData(data);
+    if (zone) {
+      const [west, south, east, north] = zone.properties.bbox;
+      map.fitBounds([[west, south], [east, north]], { padding: 40, maxZoom: 8 });
+    }
+  }, [zone, styleReady]);
 
   // Center on the selected vessel (e.g. picked from the analytics dashboard).
   useEffect(() => {

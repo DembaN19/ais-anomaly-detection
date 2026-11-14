@@ -1,3 +1,4 @@
+import json
 from collections.abc import Iterator
 from datetime import UTC, datetime
 from typing import Any
@@ -81,7 +82,13 @@ def test_anomalies_pass_filters_as_bound_parameters(
     assert response.status_code == 200
     assert response.json()["items"][0]["started_at"] == "2026-10-25T10:00:00Z"
     sql, params = session.calls[0]
-    assert params == {"hours": 48, "criterion": "C06", "mmsi": 538000005, "limit": 200}
+    assert params == {
+        "hours": 48,
+        "criterion": "C06",
+        "mmsi": 538000005,
+        "limit": 200,
+        "zone_geom": None,
+    }
     assert "C06" not in sql
 
 
@@ -107,6 +114,76 @@ def test_risk_scores_default_to_orange_and_red(session: _FakeSession, client: Te
 
     # Then only the alert levels are requested
     assert session.calls[0][1]["levels"] == ["orange", "rouge"]
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "anomalies",
+        "kpi-events",
+        "risk-scores",
+        "active-vessels",
+        "port-traffic",
+        "destinations",
+        "eta",
+        "dashboard",
+    ],
+)
+def test_zone_filter_binds_the_zone_geometry(
+    session: _FakeSession, client: TestClient, path: str
+) -> None:
+    # When filtering an endpoint on the Red Sea business zone
+    response = client.get(f"/api/v1/analytics/{path}?zone=red-sea")
+
+    # Then the zone polygon is bound as GeoJSON and tested with PostGIS
+    assert response.status_code == 200
+    sql, params = session.calls[0]
+    assert json.loads(params["zone_geom"])["type"] == "Polygon"
+    assert "ST_Intersects" in sql
+
+
+def test_unknown_zone_is_a_404(session: _FakeSession, client: TestClient) -> None:
+    # When filtering on a zone missing from the catalog / Then 404 before any query
+    assert client.get("/api/v1/analytics/anomalies?zone=nowhere").status_code == 404
+    assert session.calls == []
+
+
+def test_traffic_of_a_business_zone_reads_the_zone_traffic_mart(
+    session: _FakeSession, client: TestClient
+) -> None:
+    # When asking the traffic of a dbt business zone
+    client.get("/api/v1/analytics/traffic?zone=red-sea")
+
+    # Then the pre-aggregated mart is filtered on its zone_id
+    sql, params = session.calls[0]
+    assert "analytics.fct_zone_traffic" in sql
+    assert params["zone_id"] == "red-sea"
+
+
+def test_traffic_of_another_zone_is_recomputed_from_positions(
+    session: _FakeSession, client: TestClient
+) -> None:
+    # When asking the traffic of a zone dbt does not aggregate (an EEZ)
+    client.get("/api/v1/analytics/traffic?zone=eez-8352&hours=48")
+
+    # Then it is counted from the positions, prefiltered on the zone envelope
+    sql, params = session.calls[0]
+    assert "analytics.fct_vessel_position" in sql
+    assert params["zone_id"] == "eez-8352"
+    assert params["xmin"] < 43.2 < params["xmax"]
+    assert params["ymin"] < 11.6 < params["ymax"]
+
+
+def test_dashboard_of_a_zone_is_recomputed_from_vessel_positions(
+    session: _FakeSession, client: TestClient
+) -> None:
+    # When asking the dashboard of a zone
+    client.get("/api/v1/analytics/dashboard?zone=hoa-operational-area")
+
+    # Then the global mart is not read: vessels are placed by their last position
+    sql, _ = session.calls[0]
+    assert "mart_dashboard_kpis" not in sql
+    assert "analytics.dim_vessel" in sql
 
 
 class _PgError(Exception):

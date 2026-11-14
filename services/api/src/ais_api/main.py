@@ -7,10 +7,11 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 
 from libs.ais_common.schemas import KPIResponse
 
-from .analytics import ANOMALIES_SQL, build_router, fetch_analytics
+from .analytics import ANOMALIES_SQL, NO_ZONE, build_router, fetch_analytics
 from .config import Settings
 from .repositories import fetch_active, fetch_detail, fetch_kpis, fetch_track
 from .ws_manager import WebSocketHub
+from .zones import build_zone_router
 
 settings = Settings()
 engine = create_async_engine(
@@ -42,7 +43,8 @@ app.add_middleware(
     allow_headers=["*"],
 )
 app.mount("/metrics", make_asgi_app())
-app.include_router(build_router(get_session, settings.analytics_schema))
+app.include_router(build_router(get_session, settings.analytics_schema, settings.geo_dir))
+app.include_router(build_zone_router(settings.geo_dir))
 
 
 @app.get("/health/live")
@@ -116,7 +118,7 @@ async def anomalies(
         session,
         settings.analytics_schema,
         ANOMALIES_SQL,
-        {"hours": hours, "criterion": None, "mmsi": None, "limit": limit},
+        {"hours": hours, "criterion": None, "mmsi": None, "limit": limit, **NO_ZONE},
     )
     return {"items": items}
 

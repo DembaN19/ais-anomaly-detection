@@ -142,6 +142,20 @@ service ; `STORAGE_BACKEND=local` reste possible hors Docker (dossier `STORAGE_U
 docker compose exec minio sh -c 'mc alias set local http://localhost:9000 "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD" >/dev/null && mc ls --recursive local/ais/bronze | head'
 ```
 
+**Stockage chaud / froid** : `ais/bronze/` ne garde que les **24 dernières heures** (chaud :
+petits fichiers `zstd` rapides à écrire). Une fois par jour, le DAG `ais_bronze_cold_storage`
+(`storage/cold_tier.py`) prend chaque heure entièrement passée depuis plus de 24 h, fusionne ses
+fichiers en **un seul** `ais/cold/year=…/hour=HH/part-cold.parquet`, dédupliqué par `event_id`,
+trié par `mmsi` puis `observed_at`, compressé en **zstd niveau 19** (taux proche de brotli 11 et
+meilleur que gzip, lecture bien plus rapide), vérifie le nombre de lignes, puis supprime les
+fichiers chauds. Relancer est sans risque : un fichier froid existant est fusionné (arrivées
+tardives), sans doublon. Hors Docker :
+
+```bash
+python -m storage.cold_tier --backend local --uri ./data/bronze            # -> ./data/cold
+python -m storage.cold_tier --backend minio --uri s3://ais/bronze --codec gzip  # gzip / brotli possibles
+```
+
 ### `postgres` (PostGIS)
 
 **Rôle** : base `ais`. Le schéma est créé au premier démarrage par
@@ -185,6 +199,7 @@ Code : `services/api/src/ais_api/`. Documentation interactive : http://localhost
 | `GET /api/v1/vessels/active?freshness_minutes=15` | navires vus dans les N dernières minutes |
 | `GET /api/v1/vessels/{mmsi}` et `/track?hours=24` | détail et trace d'un navire |
 | `GET /api/v1/kpis` | KPI temps réel (actifs, vitesse moyenne, fraîcheur…) |
+| `GET /api/v1/zones` et `/zones/{id}` | catalogue des zones filtrables (zone opérationnelle, zones métier, 285 ZEE mondiales) et Feature GeoJSON d'une zone |
 | `GET /api/v1/anomalies` | anomalies C01–C15 calculées par dbt (`analytics.fct_anomaly_events`) |
 | `GET /api/v1/analytics/*` | marts dbt pour le tableau de bord : `dashboard`, `anomalies`, `kpi-events`, `risk-scores`, `traffic`, `active-vessels`, `speed`, `port-calls`, `port-traffic`, `destinations`, `eta`, `feed-quality`, `vessels/{mmsi}` ; 503 tant que dbt n'a pas tourné |
 | `WS /ws/ais` | positions en direct |
@@ -207,6 +222,25 @@ le tableau de bord des KPI calculés par dbt : synthèse, trafic par zone, navir
 répartition par type et pavillon, anomalies, escales, destinations, ETA et qualité du flux.
 Cliquer un navire l'affiche sur la carte avec son risque et ses dernières anomalies.
 L'onglet affiche un message tant que le DAG `ais_transformations` n'a pas tourné.
+
+**Filtre de zone** (en-tête) : un champ de recherche et une liste pour choisir la zone affichée,
+par défaut la zone opérationnelle Corne de l'Afrique. Au choix : les zones métier
+(`config/geo/zones.geojson`), l'une des **285 ZEE** du monde (`config/geo/world_eez.geojson`) ou
+« Monde entier ». La zone est tracée et cadrée sur la carte ; seuls les navires à l'intérieur
+(liste initiale et flux WebSocket) sont affichés, le badge indique `dans la zone / reçus`.
+Le même filtre s'applique à l'onglet **Analytique** (paramètre `zone` des endpoints
+`/api/v1/analytics/*`, test PostGIS `ST_Intersects`) : anomalies et KPI par leur position, navires
+(synthèse, types/pavillons, risques, destinations, ETA) par leur **dernière position connue**
+(`dim_vessel`), arrivées par la position du port. Le trafic horaire lit `fct_zone_traffic` pour une
+zone métier et est recalculé depuis `fct_vessel_position` (sans temps de présence) pour une ZEE ou la
+zone opérationnelle. Seule la qualité du flux reste globale (mention dans l'onglet).
+Le filtre ne change pas l'abonnement de l'ingestion : une zone hors de la bbox ingérée
+(`config/geo/horn_of_africa.geojson`) reste vide.
+
+`world_eez.geojson` est dérivé de Marine Regions World EEZ v12 (Flanders Marine Institute 2023,
+CC-BY 4.0, https://doi.org/10.14284/632), simplifié (~2 km, îles < 0,05 °² comblées) pour
+l'affichage et le filtrage, sans valeur juridique. Le régénérer :
+`uv run python scripts/build_world_eez.py <chemin>/World_EEZ_v12_20231025_gpkg/eez_v12.gpkg`.
 
 **À savoir** :
 
@@ -254,6 +288,7 @@ pause, l'activer une fois dans l'interface.
 | `ais_full_refresh` | manuel | `dbt build --full-refresh` | reconstruction complète (panne > 48 h, seuils, seeds ports) |
 | `ais_quality` | 5 min | `scripts/check_freshness.py` : dernière position < 120 s | tâche verte ou rouge |
 | `ais_ml_features` | 1 h | `scripts/build_features.py` | `features.vessel_recent_features` |
+| `ais_bronze_cold_storage` | 1/jour (03:00) | `python -m storage.cold_tier` : heures Bronze > 24 h compactées en zstd 19 | `s3://ais/cold/…/part-cold.parquet` |
 
 > Avec aisstream, `ais_quality` échoue souvent : la source envoie peu de positions sur la zone.
 > C'est un faux positif.

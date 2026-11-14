@@ -1,5 +1,5 @@
 import { useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { ZONES, fmtHour, zoneLabel } from '../format';
+import { ZONES, fmtHour, zoneLabel as businessZoneLabel } from '../format';
 import { buildZoneSeries, niceTicks } from '../transform';
 import type { ZoneTraffic } from '../types';
 
@@ -9,14 +9,27 @@ const LABEL_MIN_GAP = 14;
 // Labels further apart than this horizontally cannot collide, whatever their height.
 const LABEL_MIN_DX = 140;
 
-/** Color follows the zone (fixed order of ZONES), never its rank in the current data. */
-const seriesVar = (zone: string) => `var(--series-${ZONES.findIndex(z => z.id === zone) + 1})`;
+/**
+ * Color follows the zone (fixed order of ZONES), never its rank in the current data; a zone
+ * outside ZONES (EEZ, operational area) is shown alone and takes the first color.
+ */
+const seriesVar = (zone: string) => `var(--series-${Math.max(0, ZONES.findIndex(z => z.id === zone)) + 1})`;
 
-export function ZoneTrafficChart({ rows }: { rows: ZoneTraffic[] }) {
+type Props = {
+  rows: ZoneTraffic[];
+  /** Selected zone, whose series the API returns when it is not a business zone. */
+  zone?: { id: string; label: string } | null;
+};
+
+export function ZoneTrafficChart({ rows, zone = null }: Props) {
   const wrapper = useRef<HTMLDivElement | null>(null);
   const [width, setWidth] = useState(640);
   const [hover, setHover] = useState<number | null>(null);
-  const { hours, series } = useMemo(() => buildZoneSeries(rows, ZONES.map(z => z.id)), [rows]);
+  const { hours, series } = useMemo(
+    () => buildZoneSeries(rows, zone ? [...ZONES.map(z => z.id), zone.id] : ZONES.map(z => z.id)),
+    [rows, zone],
+  );
+  const zoneLabel = (id: string) => (zone && id === zone.id ? zone.label : businessZoneLabel(id));
 
   const hasData = hours.length > 0;
   // Measured before paint, and re-attached once the data (hence the wrapper) exists.

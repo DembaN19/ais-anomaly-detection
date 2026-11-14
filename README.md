@@ -144,7 +144,7 @@ Services :
 | PostgreSQL | localhost:5432 |
 | Redis | localhost:6379 |
 | MinIO | http://localhost:9001 |
-| Airflow | http://localhost:8080 |
+| Airflow | utilise  |
 | Prometheus | http://localhost:9090 |
 | Grafana | http://localhost:3000 |
 

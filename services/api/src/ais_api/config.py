@@ -9,6 +9,8 @@ class Settings(BaseSettings):
     cors_origins: str = "http://localhost:5173"
     # Schema built by dbt; interpolated in SQL, hence the identifier pattern.
     analytics_schema: str = Field(default="analytics", pattern=r"^[a-z_][a-z0-9_]*$")
+    # Zone GeoJSON files (operational area, business zones, world EEZ).
+    geo_dir: str = "config/geo"
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
