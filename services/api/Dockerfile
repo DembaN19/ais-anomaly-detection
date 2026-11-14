@@ -1,8 +1,11 @@
 FROM python:3.11-slim
 WORKDIR /opt/ais
-COPY pyproject.toml .
+# Deps first (slow, stable layer): editing code must not reinstall them.
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+# Code runs from WORKDIR (uvicorn adds it to sys.path), no package install needed.
 COPY libs ./libs
-RUN pip install --no-cache-dir .
-COPY services/api ./services/api
 COPY config/geo ./config/geo
+COPY services/api ./services/api
+EXPOSE 8000
 CMD ["uvicorn", "services.api.src.ais_api.main:app", "--host", "0.0.0.0", "--port", "8000"]

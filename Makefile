@@ -1,4 +1,4 @@
-.PHONY: up down logs test lint dbt frontend
+.PHONY: up down logs test lint dbt frontend requirements
 
 up:
 	docker compose up --build -d
@@ -20,3 +20,7 @@ dbt:
 
 frontend:
 	cd apps/web && npm install && npm run dev
+
+# Regenerate the runtime deps installed by the service images (run after editing pyproject.toml).
+requirements:
+	uv export --frozen --no-dev --no-emit-project --no-hashes --no-header -o requirements.txt
