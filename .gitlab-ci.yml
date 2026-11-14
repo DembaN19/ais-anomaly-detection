@@ -1,32 +1,54 @@
 stages: [lint, test, frontend, dbt, image]
 
+variables:
+  # Caches must live inside the project dir to be saved by GitLab between jobs.
+  PIP_CACHE_DIR: "$CI_PROJECT_DIR/.cache/pip"
+  npm_config_cache: "$CI_PROJECT_DIR/.cache/npm"
+
+# Same deps for lint and test: one shared wheel cache, invalidated when deps change.
+.pip-cache: &pip-cache
+  key:
+    files: [pyproject.toml]
+    prefix: pip
+  paths: [.cache/pip]
+
 python-lint:
   image: python:3.11-slim
   stage: lint
+  cache: *pip-cache
   script:
-    - pip install --no-cache-dir '.[dev]'
+    - pip install '.[dev]'
     - ruff check .
 
 python-test:
   image: python:3.11-slim
   stage: test
+  cache: *pip-cache
   script:
-    - pip install --no-cache-dir '.[dev]'
+    - pip install '.[dev]'
     - pytest --cov=libs --cov=services --cov-report=term-missing
 
 frontend-build:
   image: node:22-alpine
   stage: frontend
+  cache:
+    key:
+      files: [apps/web/package.json]
+      prefix: npm
+    paths: [.cache/npm]
   script:
     - cd apps/web
-    - npm install
+    - npm install --prefer-offline --no-audit --no-fund
     - npm run build
 
 dbt-parse:
   image: python:3.11-slim
   stage: dbt
+  cache:
+    key: pip-dbt-1.12.0
+    paths: [.cache/pip]
   script:
-    - pip install --no-cache-dir 'dbt-core==1.12.0' 'dbt-postgres==1.11.0'
+    - pip install 'dbt-core==1.12.0' 'dbt-postgres==1.11.0'
     - cd dbt/ais_analytics
     - dbt parse --target postgres
 
