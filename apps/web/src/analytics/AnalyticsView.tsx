@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import type { ZoneFeature } from '../domain';
 import { AnalyticsUnavailable, getAnalytics, type AnalyticsData } from './api';
 import { AnomalyFeed } from './components/AnomalyFeed';
 import { BarList } from './components/BarList';
@@ -16,7 +17,15 @@ const PERIODS = [
 // dbt refreshes the analytics schema every 5 min.
 const REFRESH_MS = 60_000;
 
-export function AnalyticsView({ onSelectVessel }: { onSelectVessel: (mmsi: number) => void }) {
+type Props = {
+  /** Zone selected in the header; null = whole world. */
+  zone: ZoneFeature | null;
+  onSelectVessel: (mmsi: number) => void;
+};
+
+export function AnalyticsView({ zone, onSelectVessel }: Props) {
+  const zoneId = zone?.properties.id ?? null;
+  const chartZone = useMemo(() => zone && { id: zone.properties.id, label: zone.properties.name }, [zone]);
   const [hours, setHours] = useState(24);
   const [data, setData] = useState<AnalyticsData | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -24,11 +33,11 @@ export function AnalyticsView({ onSelectVessel }: { onSelectVessel: (mmsi: numbe
 
   const load = useCallback(() => {
     setLoading(true);
-    getAnalytics(hours)
+    getAnalytics(hours, zoneId)
       .then(result => { setData(result); setError(null); })
       .catch(err => setError(err instanceof AnalyticsUnavailable ? err.message : `Erreur de chargement : ${err.message}`))
       .finally(() => setLoading(false));
-  }, [hours]);
+  }, [hours, zoneId]);
 
   useEffect(() => {
     load();
@@ -56,6 +65,7 @@ export function AnalyticsView({ onSelectVessel }: { onSelectVessel: (mmsi: numbe
     <div className="filters" role="group" aria-label="Période">
       {PERIODS.map(p => <button key={p.hours} className={p.hours === hours ? 'chip active' : 'chip'}
                                 onClick={() => setHours(p.hours)}>{p.label}</button>)}
+      <span className="sub">Zone : {zone ? zone.properties.name : 'monde entier'}</span>
       {data && <span className="sub">Calculé le {fmtDateTime(data.summary.generated_at)} · rafraîchi toutes les minutes</span>}
     </div>
 
@@ -78,7 +88,7 @@ export function AnalyticsView({ onSelectVessel }: { onSelectVessel: (mmsi: numbe
       <article className="panel-card wide">
         <h2>Navires actifs par zone</h2>
         <p className="sub">Nombre de navires distincts par heure (S03)</p>
-        <ZoneTrafficChart rows={data.traffic} />
+        <ZoneTrafficChart rows={data.traffic} zone={chartZone} />
       </article>
 
       <article className="panel-card wide">
@@ -133,7 +143,7 @@ export function AnalyticsView({ onSelectVessel }: { onSelectVessel: (mmsi: numbe
       </article>
       <article className="panel-card">
         <h2>Qualité du flux</h2>
-        <p className="sub">Dernière heure (S07)</p>
+        <p className="sub">Dernière heure (S07), tout le flux : non filtré par zone</p>
         <div className="stat-row compact">
           <StatTile label="Messages / min" value={fmtDecimal(derived.feedLast?.messages_per_minute)} hint={`${fmtCount(derived.messages)} sur la période`} />
           <StatTile label="Écartés au nettoyage" value={fmtPercent(derived.feedLast?.filtered_rate)} />

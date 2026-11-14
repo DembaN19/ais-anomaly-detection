@@ -1,4 +1,4 @@
-import type { KPI, Vessel } from './domain';
+import type { KPI, Vessel, ZoneFeature, ZoneSummary } from './domain';
 
 const API_URL = import.meta.env.VITE_API_URL ?? 'http://localhost:8000';
 const WS_URL = import.meta.env.VITE_WS_URL ?? 'ws://localhost:8000/ws/ais';
@@ -19,6 +19,18 @@ export async function getKpis(): Promise<KPI> {
   const response = await fetch(`${API_URL}/api/v1/kpis`);
   if (!response.ok) throw new Error(`KPI API ${response.status}`);
   return (await response.json()) as KPI;
+}
+
+export async function getZones(): Promise<{ default: string; items: ZoneSummary[] }> {
+  const response = await fetch(`${API_URL}/api/v1/zones`);
+  if (!response.ok) throw new Error(`Zones API ${response.status}`);
+  return await response.json();
+}
+
+export async function getZone(id: string): Promise<ZoneFeature> {
+  const response = await fetch(`${API_URL}/api/v1/zones/${encodeURIComponent(id)}`);
+  if (!response.ok) throw new Error(`Zone API ${response.status}`);
+  return (await response.json()) as ZoneFeature;
 }
 
 export function connectAIS(onMessage: (vessel: Vessel) => void): () => void {

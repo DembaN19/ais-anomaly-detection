@@ -48,7 +48,8 @@ export type ZoneTraffic = {
   zone_id: string;
   active_vessels: number;
   average_speed_knots: number | null;
-  presence_hours: number;
+  /** Null for a zone recomputed from positions (not a dbt business zone). */
+  presence_hours: number | null;
 };
 
 export type ActiveVessels = {

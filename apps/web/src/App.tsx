@@ -1,10 +1,13 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useShallow } from 'zustand/react/shallow';
-import { getActiveVessels, getKpis, getVessel, connectAIS } from './api';
+import { getActiveVessels, getKpis, getVessel, getZone, getZones, connectAIS } from './api';
+import type { ZoneFeature, ZoneSummary } from './domain';
+import { pointInZone } from './geo';
 import { useAISStore } from './store';
 import { AISMap } from './components/Map';
 import { Kpis } from './components/Kpis';
 import { VesselPanel } from './components/VesselPanel';
+import { ALL_ZONES, ZoneFilter } from './components/ZoneFilter';
 import { AnalyticsView } from './analytics/AnalyticsView';
 
 type Tab = 'map' | 'analytics';
@@ -17,6 +20,9 @@ export default function App() {
   const setKpis = useAISStore(s => s.setKpis);
   const upsert = useAISStore(s => s.upsert);
   const select = useAISStore(s => s.select);
+  const [zones, setZones] = useState<ZoneSummary[]>([]);
+  const [zoneId, setZoneId] = useState<string>(ALL_ZONES);
+  const [zone, setZone] = useState<ZoneFeature | null>(null);
   // #analytique deep-links to the dashboard.
   const [tab, setTab] = useState<Tab>(() => (window.location.hash === '#analytique' ? 'analytics' : 'map'));
 
@@ -32,6 +38,24 @@ export default function App() {
     return () => { disconnect(); window.clearInterval(timer); };
   }, [setInitial, setKpis, upsert]);
 
+  // Zone catalog, preselecting the operational area the API designates.
+  useEffect(() => {
+    getZones().then(({ default: initial, items }) => { setZones(items); setZoneId(initial); }).catch(console.error);
+  }, []);
+
+  useEffect(() => {
+    if (zoneId === ALL_ZONES) { setZone(null); return; }
+    let current = true;
+    getZone(zoneId).then(feature => { if (current) setZone(feature); }).catch(console.error);
+    return () => { current = false; };
+  }, [zoneId]);
+
+  // Live updates arrive for every vessel; only those inside the selected zone are shown.
+  const shown = useMemo(
+    () => (zone ? vessels.filter(v => pointInZone(v.longitude, v.latitude, zone.geometry)) : vessels),
+    [vessels, zone],
+  );
+
   // A vessel picked on the dashboard may be older than the live window: load its last
   // known position before showing it on the map.
   const showVessel = useCallback((mmsi: number) => {
@@ -40,18 +64,19 @@ export default function App() {
 
   return <div className="shell">
     <header>
-      <div><h1>AIS — Corne de l'Afrique</h1><p>Supervision quasi temps réel</p></div>
+      <div><h1>AIS — Supervision maritime</h1><p>{zone ? zone.properties.name : 'Monde entier'} · quasi temps réel</p></div>
       <nav className="tabs" aria-label="Vues">
         <button className={tab === 'map' ? 'tab active' : 'tab'} aria-pressed={tab === 'map'} onClick={() => setTab('map')}>Carte</button>
         <button className={tab === 'analytics' ? 'tab active' : 'tab'} aria-pressed={tab === 'analytics'} onClick={() => setTab('analytics')}>Analytique</button>
       </nav>
-      <div className="badge">{vessels.length} navires en mémoire</div>
+      <ZoneFilter zones={zones} value={zoneId} onChange={setZoneId} />
+      <div className="badge">{zone ? `${shown.length} / ${vessels.length}` : vessels.length} navires</div>
     </header>
     {tab === 'map' ? <Kpis kpis={kpis} /> : <div />}
     <main>
-      <AISMap vessels={vessels} />
+      <AISMap vessels={shown} zone={zone} />
       {tab === 'map' && <VesselPanel />}
-      {tab === 'analytics' && <div className="analytics-layer"><AnalyticsView onSelectVessel={showVessel} /></div>}
+      {tab === 'analytics' && <div className="analytics-layer"><AnalyticsView zone={zone} onSelectVessel={showVessel} /></div>}
     </main>
   </div>;
 }

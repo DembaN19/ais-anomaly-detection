@@ -11,8 +11,8 @@ x-airflow-common: &airflow-common
     AIRFLOW__CORE__EXECUTOR: LocalExecutor
     AIRFLOW__CORE__LOAD_EXAMPLES: "false"
     TZ: *timezone
-    # Naive DAG dates and the UI default are read in this timezone; schedules here are */5 and
-    # hourly, so they fire at the same instants as in UTC.
+    # Naive DAG dates and the UI default are read in this timezone: */5 and hourly schedules
+    # fire at the same instants as in UTC, the daily cold-storage run at 03:00 Paris time.
     AIRFLOW__CORE__DEFAULT_TIMEZONE: *timezone
     # Airflow 3: tasks report to the API server, authenticated with a JWT shared by all components.
     AIRFLOW__CORE__EXECUTION_API_SERVER_URL: http://airflow-api:8080/execution/
@@ -22,6 +22,13 @@ x-airflow-common: &airflow-common
     # Simple auth manager (Airflow 3 default): fixed admin user, password set by api-server.sh.
     AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_USERS: ${AIRFLOW_ADMIN_USERNAME:-admin}:admin
     AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_PASSWORDS_FILE: /opt/airflow/simple_auth_manager_passwords.json
+    # Bronze in MinIO, for the ais_bronze_cold_storage DAG (same target as bronze-writer).
+    BRONZE_STORAGE_BACKEND: minio
+    BRONZE_STORAGE_URI: s3://ais/bronze
+    S3_ENDPOINT_URL: http://minio:9000
+    AWS_ACCESS_KEY_ID: ${MINIO_ROOT_USER:-minio}
+    AWS_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:-minio-password-change-me}
+    AWS_REGION: us-east-1
   volumes:
     - ./airflow/dags:/opt/airflow/dags:ro
     - .:/opt/ais
@@ -106,7 +113,8 @@ services:
     environment:
       MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minio}
       MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minio-password-change-me}
-    ports: ["9000:9000", "9001:9001"]
+    # Host ports overridable in .env when 9000/9001 are taken (containers always use minio:9000).
+    ports: ["${MINIO_API_PORT:-9000}:9000", "${MINIO_CONSOLE_PORT:-9001}:9001"]
     volumes: ["minio_data:/data"]
     healthcheck:
       test: ["CMD", "curl", "-fs", "http://localhost:9000/minio/health/live"]

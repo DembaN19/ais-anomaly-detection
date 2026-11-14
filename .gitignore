@@ -16,3 +16,5 @@ data/
 logs/
 # dbt artifacts (one folder per Airflow task)
 dbt/ais_analytics/target/
+.user.yml
+.cache/
