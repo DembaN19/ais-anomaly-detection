@@ -19,29 +19,36 @@ HEADER = (
     "Type of position fixing device,Draught,Destination,ETA,Data source type,A,B,C,D"
 )
 START = date(2025, 3, 1)
+IMOS = {219000002: 9321483}  # a valid IMO of its own, so no two vessels share one
 
 
-def _csv(day: date) -> bytes:
-    def row(hms: str, mmsi: int, lat: float, mobile: str = "Class A") -> str:
+def _csv(day: date, rows: list[tuple[str, int, float, str, str]] | None = None) -> bytes:
+    """rows: (hh:mm:ss, mmsi, latitude, name, mobile type); default is the standard day."""
+
+    def row(hms: str, mmsi: int, lat: float, name: str = "TEST", mobile: str = "Class A") -> str:
         return (
             f"{day:%d/%m/%Y} {hms},{mobile},{mmsi},{lat},12.0,Under way using engine,0.0,5.0,"
-            f"90.0,90,9074729,OXAB,TEST,Cargo,,20,150,GPS,8.5,HAMBURG,,AIS,10,140,5,15"
+            f"90.0,90,{IMOS.get(mmsi, 9074729)},OXAB,{name},Cargo,,20,150,GPS,8.5,HAMBURG,,AIS,"
+            f"10,140,5,15"
         )
+
+    if rows is not None:
+        return "\n".join([HEADER, *(row(*r) for r in rows)]).encode()
 
     lines = [
         HEADER,
         row("00:20:00", 219000001, 55.0),
         row("23:50:00", 219000001, 55.1),
         row("12:00:00", 219000002, 56.0),
-        row("12:00:00", 2190000, 56.0, "Base Station"),
+        row("12:00:00", 2190000, 56.0, mobile="Base Station"),
     ]
     return "\n".join(lines).encode()
 
 
-def _zip(day: date) -> bytes:
+def _zip(day: date, csv_bytes: bytes | None = None) -> bytes:
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
-        archive.writestr(f"aisdk-{day:%Y-%m-%d}.csv", _csv(day))
+        archive.writestr(f"aisdk-{day:%Y-%m-%d}.csv", csv_bytes or _csv(day))
     return buffer.getvalue()
 
 
@@ -88,15 +95,16 @@ def ctx(tmp_path, server):
 
 def _status(ctx, day):
     row = ctx.manifest.get(day)
-    return [row[f"{layer}_status"] for layer in ("bronze", "silver", "gold", "load")]
+    return [row[f"{layer}_status"] for layer in ("bronze", "silver", "gold", "events", "load")]
 
 
 def test_process_day_runs_every_layer_and_records_the_manifest(ctx):
     outcome = pipeline.process_day(ctx, START)
     assert set(outcome.values()) == {"ran"}
     row = ctx.manifest.get(START)
-    assert _status(ctx, START) == ["ok"] * 4
+    assert _status(ctx, START) == ["ok"] * 5
     assert row["rows_read"] == 4 and row["rows_silver"] == 4 and row["rows_gold"] == 3
+    assert row["events_status"] == "ok" and row["rows_events"] == 1  # one AIS gap
     assert len(row["sha256"]) == 64 and row["size_bytes"] > 0
     with ctx.engine.connect() as conn:
         count = conn.execute(sa.text("select count(*) from gold_vessel_day")).scalar()
@@ -114,7 +122,13 @@ def test_missing_output_is_rebuilt_even_if_manifest_says_ok(ctx):
     pipeline.process_day(ctx, START)
     ctx.filesystem.delete_file(gold_key(ctx.root, START))
     outcome = pipeline.process_day(ctx, START)
-    assert outcome == {"bronze": "skipped", "silver": "skipped", "gold": "ran", "load": "ran"}
+    assert outcome == {
+        "bronze": "skipped",
+        "silver": "skipped",
+        "gold": "ran",
+        "events": "ran",
+        "load": "ran",
+    }
 
 
 def test_backfill_carries_the_last_message_across_midnight(ctx):
@@ -142,11 +156,11 @@ def test_backfill_stops_at_a_failure_then_resumes(ctx, server):
     assert ctx.manifest.get(START + timedelta(days=1))["last_error"] is None
 
 
-def test_gold_needs_the_previous_day_silver(ctx):
+def test_gold_needs_the_state_left_by_the_previous_day(ctx):
     later = START + timedelta(days=1)
     with pytest.raises(pipeline.MissingPredecessorError):
         pipeline.process_day(ctx, later)
-    assert _status(ctx, later) == ["ok", "ok", "failed", "pending"]
+    assert _status(ctx, later) == ["ok", "ok", "failed", "pending", "pending"]
 
 
 def test_daily_refuses_to_run_past_a_hole_then_works_after_backfill(ctx):
@@ -236,3 +250,38 @@ def test_settings_from_env(monkeypatch):
 def test_silver_partition_is_written_where_the_layout_says(ctx):
     pipeline.process_day(ctx, START)
     assert ctx.filesystem.get_file_info(silver_key(ctx.root, START)).size > 0
+
+
+def test_a_vessel_absent_for_days_gives_a_dark_event_and_an_identity_change(ctx, server):
+    day2, day3 = START + timedelta(days=1), START + timedelta(days=2)
+    server.payload_override[day2] = httpx.Response(
+        200, content=_zip(day2, _csv(day2, [("12:00:00", 219000002, 56.0, "TEST", "Class A")]))
+    )
+    server.payload_override[day3] = httpx.Response(
+        200, content=_zip(day3, _csv(day3, [("05:00:00", 219000001, 55.2, "RENAMED", "Class A")]))
+    )
+    result = pipeline.backfill(ctx, START, day3)
+    assert len(result["done"]) == 3 and not result["failed"]
+
+    with ctx.engine.connect() as conn:
+        dark = conn.execute(
+            sa.text(
+                "select mmsi, duration_s, spans_day_boundary from dark_events where day = :day"
+            ),
+            {"day": day3},
+        ).all()
+        identity = conn.execute(
+            sa.text("select mmsi, event_type, field, old_value, new_value from identity_events")
+        ).all()
+    # Silent from 23:50 on day 1 to 05:00 on day 3: 29 h 10 min, found thanks to the state.
+    assert dark == [(219000001, 29 * 3600 + 10 * 60, True)]
+    assert identity == [(219000001, "changed", "name", "TEST", "RENAMED")]
+    assert ctx.manifest.get(day3)["rows_events"] == 2
+
+
+def test_events_are_replaced_not_duplicated_when_a_day_is_replayed(ctx):
+    pipeline.process_day(ctx, START)
+    pipeline.process_day(ctx, START, force=True)
+    with ctx.engine.connect() as conn:
+        assert conn.execute(sa.text("select count(*) from dark_events")).scalar() == 1
+        assert conn.execute(sa.text("select count(*) from gold_vessel_day")).scalar() == 2

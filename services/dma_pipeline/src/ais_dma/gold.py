@@ -14,7 +14,7 @@ import math
 import pyarrow as pa
 import pyarrow.compute as pc
 
-FEATURE_VERSION = "1"
+FEATURE_VERSION = "2"
 EARTH_RADIUS_M = 6_371_008.8
 MS_TO_KNOTS = 1.943844
 
@@ -32,6 +32,8 @@ FEATURE_SCHEMA = pa.schema(
             ("cog", pa.float64()), ("heading", pa.int32()), ("rot", pa.float64()),
             ("nav_status", pa.string()), ("ship_type", pa.string()), ("length", pa.float64()),
             ("width", pa.float64()), ("draught", pa.float64()), ("quality_flags", pa.int32()),
+            ("prev_ts_utc", pa.timestamp("us", tz="UTC")), ("prev_latitude", pa.float64()),
+            ("prev_longitude", pa.float64()),
             ("dt_prev_s", pa.float64()), ("ais_gap_duration_s", pa.float64()),
             ("distance_prev_m", pa.float64()), ("calculated_speed_kn", pa.float64()),
             ("speed_inconsistency_kn", pa.float64()), ("course_change_deg", pa.float64()),
@@ -95,6 +97,32 @@ def last_per_vessel(rows: pa.Table) -> pa.Table:
     return ordered.filter(is_last)
 
 
+def haversine_m(lat1: pa.Array, lon1: pa.Array, lat2: pa.Array, lon2: pa.Array) -> pa.Array:
+    """Great-circle distance in metres between two sets of positions (degrees).
+
+    Args:
+        lat1: Latitudes of the first positions.
+        lon1: Longitudes of the first positions.
+        lat2: Latitudes of the second positions.
+        lon2: Longitudes of the second positions.
+
+    Returns:
+        Float array of distances; null where an input is null.
+    """
+    rad = math.pi / 180.0
+    dlat = pc.multiply(pc.subtract(lat1, lat2), rad / 2)
+    dlon = pc.multiply(pc.subtract(lon1, lon2), rad / 2)
+    a = pc.add(
+        pc.power(pc.sin(dlat), 2),
+        pc.multiply(
+            pc.multiply(pc.cos(pc.multiply(lat1, rad)), pc.cos(pc.multiply(lat2, rad))),
+            pc.power(pc.sin(dlon), 2),
+        ),
+    )
+    a = pc.min_element_wise(pc.max_element_wise(a, 0.0), 1.0)
+    return pc.multiply(pc.asin(pc.sqrt(a)), 2 * EARTH_RADIUS_M)
+
+
 def _previous(values: pa.Array) -> pa.Array:
     """The value of the row before (null for the first row)."""
     return pa.concat_arrays([pa.nulls(1, values.type), values.slice(0, len(values) - 1)])
@@ -133,19 +161,8 @@ def compute_features(
     elapsed = pc.cast(pc.subtract(ts, _previous(ts)), pa.int64())
     dt = pc.if_else(same, pc.divide(pc.cast(elapsed, pa.float64()), 1e6), null_f)
 
-    rad = math.pi / 180.0
     prev_lat, prev_lon = _previous(lat), _previous(lon)
-    dlat = pc.multiply(pc.subtract(lat, prev_lat), rad / 2)
-    dlon = pc.multiply(pc.subtract(lon, prev_lon), rad / 2)
-    a = pc.add(
-        pc.power(pc.sin(dlat), 2),
-        pc.multiply(
-            pc.multiply(pc.cos(pc.multiply(lat, rad)), pc.cos(pc.multiply(prev_lat, rad))),
-            pc.power(pc.sin(dlon), 2),
-        ),
-    )
-    a = pc.min_element_wise(pc.max_element_wise(a, 0.0), 1.0)
-    distance = pc.if_else(same, pc.multiply(pc.asin(pc.sqrt(a)), 2 * EARTH_RADIUS_M), null_f)
+    distance = pc.if_else(same, haversine_m(lat, lon, prev_lat, prev_lon), null_f)
 
     usable_dt = pc.fill_null(pc.greater_equal(dt, 1.0), False)
     speed = pc.if_else(usable_dt, pc.multiply(pc.divide(distance, dt), MS_TO_KNOTS), null_f)
@@ -159,6 +176,9 @@ def compute_features(
     is_jump = pc.fill_null(pc.greater(speed, jump_speed_knots), False)
     features = {
         **{name: col[name] for name in BASE_COLUMNS},
+        "prev_ts_utc": pc.if_else(same, _previous(ts), pa.scalar(None, ts.type)),
+        "prev_latitude": pc.if_else(same, prev_lat, null_f),
+        "prev_longitude": pc.if_else(same, prev_lon, null_f),
         "dt_prev_s": dt,
         "ais_gap_duration_s": pc.if_else(is_gap, dt, null_f),
         "distance_prev_m": distance,

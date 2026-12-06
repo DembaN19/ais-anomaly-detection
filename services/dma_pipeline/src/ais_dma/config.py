@@ -28,6 +28,10 @@ class DmaSettings:
         gap_threshold_s: Silence between two messages from which an AIS gap is flagged.
         jump_speed_knots: Calculated speed from which a position jump is flagged.
         vessel_mobile_types: "Type of mobile" values kept in Gold.
+        sts_bin_s: Time resolution of the STS candidate detector, in seconds.
+        sts_max_distance_m: Largest distance between two vessels counted as close.
+        sts_max_sog_kn: Largest speed over ground of both vessels counted as slow.
+        sts_min_duration_s: Shortest sustained proximity reported as a candidate.
         tmp_dir: Directory for the temporary download, None for the system default.
     """
 
@@ -41,6 +45,10 @@ class DmaSettings:
     gap_threshold_s: int = 3600
     jump_speed_knots: float = 50.0
     vessel_mobile_types: tuple[str, ...] = ("Class A", "Class B")
+    sts_bin_s: int = 600
+    sts_max_distance_m: float = 500.0
+    sts_max_sog_kn: float = 3.0
+    sts_min_duration_s: int = 3600
     tmp_dir: str | None = None
 
     @classmethod
@@ -62,5 +70,11 @@ class DmaSettings:
             source_tz=env("DMA_SOURCE_TZ", defaults.source_tz),
             gap_threshold_s=int(env("DMA_GAP_THRESHOLD_SECONDS", defaults.gap_threshold_s)),
             jump_speed_knots=float(env("DMA_JUMP_SPEED_KNOTS", defaults.jump_speed_knots)),
+            sts_bin_s=int(env("DMA_STS_BIN_SECONDS", defaults.sts_bin_s)),
+            sts_max_distance_m=float(env("DMA_STS_MAX_DISTANCE_M", defaults.sts_max_distance_m)),
+            sts_max_sog_kn=float(env("DMA_STS_MAX_SOG_KNOTS", defaults.sts_max_sog_kn)),
+            sts_min_duration_s=int(
+                env("DMA_STS_MIN_DURATION_SECONDS", defaults.sts_min_duration_s)
+            ),
             tmp_dir=env("DMA_TMP_DIR") or None,
         )
