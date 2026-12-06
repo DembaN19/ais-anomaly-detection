@@ -264,7 +264,7 @@ def test_zone_vessels_counts_each_vessel_in_every_zone_containing_it(
     assert counts["hoa-operational-area"] == 3
     assert counts["red-sea"] == 2
     assert counts["djibouti-approaches"] == 1
-    assert "pas-de-calais" not in counts
+    assert "eez-5677" not in counts  # French EEZ
 
 
 def test_zone_vessels_are_sorted_by_count_with_zone_name_and_kind(

@@ -6,7 +6,6 @@ export const ZONES: { id: string; label: string }[] = [
   { id: 'bab-el-mandeb', label: 'Bab-el-Mandeb' },
   { id: 'red-sea', label: 'Mer Rouge' },
   { id: 'djibouti-approaches', label: 'Approches Djibouti' },
-  { id: 'pas-de-calais', label: 'Pas-de-Calais (test)' },
 ];
 
 export const zoneLabel = (id: string | null) =>
