@@ -1,4 +1,4 @@
-"""One archive day through bronze -> silver -> gold -> load, and the two run modes.
+"""One archive day through bronze -> silver -> gold -> events -> load, and the two run modes.
 
 ``backfill`` walks the whole history; ``daily`` processes yesterday after checking that the
 history is contiguous. Both call ``process_day``, so the daily run enriches the Gold ML table
@@ -16,26 +16,30 @@ from datetime import date, timedelta
 from typing import Any
 
 import httpx
+import pyarrow as pa
 import sqlalchemy as sa
 from pyarrow import fs
 
-from services.dma_pipeline.src.ais_dma import gold, serving, silver, source
+from services.dma_pipeline.src.ais_dma import events, gold, serving, silver, source
 from services.dma_pipeline.src.ais_dma.config import DmaSettings
 from services.dma_pipeline.src.ais_dma.io import exists, read_parquet, write_parquet
 from services.dma_pipeline.src.ais_dma.layout import (
     bronze_key,
+    events_key,
     gold_key,
+    gold_state_key,
     gold_vessel_day_key,
+    identity_state_key,
     silver_key,
 )
 from services.dma_pipeline.src.ais_dma.manifest import Manifest
 
-CODE_VERSION = "dma-1"
+CODE_VERSION = "dma-2"
 logger = logging.getLogger(__name__)
 
 
 class MissingPredecessorError(RuntimeError):
-    """Gold of a day needs the Silver of the previous day, which is not there."""
+    """A layer of a day needs the state left by the previous day, which is not there."""
 
 
 class ContinuityError(RuntimeError):
@@ -83,17 +87,19 @@ def _silver(ctx: Context, day: date) -> dict[str, Any]:
     }
 
 
+def _previous_state(ctx: Context, day: date, key: str, what: str) -> pa.Table | None:
+    """State left by the previous day (None for the very first day of the history)."""
+    if day <= ctx.settings.start_date:
+        return None
+    if not exists(ctx.filesystem, key):
+        raise MissingPredecessorError(f"{day}: {what} of the previous day is missing")
+    return read_parquet(ctx.filesystem, key)
+
+
 def _gold(ctx: Context, day: date) -> dict[str, Any]:
     settings = ctx.settings
-    carry = None
-    if day > settings.start_date:
-        previous = silver_key(ctx.root, day - timedelta(days=1))
-        if not exists(ctx.filesystem, previous):
-            raise MissingPredecessorError(f"{day}: Silver of {day - timedelta(days=1)} is missing")
-        carry_rows = read_parquet(ctx.filesystem, previous, gold.SELECTION_COLUMNS)
-        carry = gold.last_per_vessel(
-            gold.select_vessel_rows(carry_rows, settings.vessel_mobile_types)
-        )
+    yesterday = day - timedelta(days=1)
+    carry = _previous_state(ctx, day, gold_state_key(ctx.root, yesterday), "last-seen state")
     today = read_parquet(ctx.filesystem, silver_key(ctx.root, day), gold.SELECTION_COLUMNS)
     rows = gold.select_vessel_rows(today, settings.vessel_mobile_types)
     features = gold.compute_features(
@@ -101,7 +107,49 @@ def _gold(ctx: Context, day: date) -> dict[str, Any]:
     )
     write_parquet(ctx.filesystem, gold_key(ctx.root, day), features)
     write_parquet(ctx.filesystem, gold_vessel_day_key(ctx.root, day), gold.vessel_day(features))
+    seen = rows if carry is None else pa.concat_tables([carry, rows])
+    write_parquet(ctx.filesystem, gold_state_key(ctx.root, day), gold.last_per_vessel(seen))
     return {"rows_gold": features.num_rows}
+
+
+_EVENT_COLUMNS = [
+    "ts_utc", "mmsi", "latitude", "longitude", "sog", "prev_ts_utc", "prev_latitude",
+    "prev_longitude", "dt_prev_s", "distance_prev_m", "calculated_speed_kn", "is_ais_gap",
+]  # fmt: skip
+_IDENTITY_COLUMNS = [
+    "mmsi", "ts_utc", "name", "callsign", "imo", "ship_type", "mobile_type", "quality_flags",
+]  # fmt: skip
+
+
+def _events(ctx: Context, day: date) -> dict[str, Any]:
+    settings = ctx.settings
+    features = read_parquet(ctx.filesystem, gold_key(ctx.root, day), _EVENT_COLUMNS)
+    dark = events.dark_events(features, settings.gap_threshold_s)
+    sts = events.sts_candidates(
+        features,
+        bin_s=settings.sts_bin_s,
+        max_distance_m=settings.sts_max_distance_m,
+        max_sog_kn=settings.sts_max_sog_kn,
+        min_duration_s=settings.sts_min_duration_s,
+    )
+    previous = _previous_state(
+        ctx, day, identity_state_key(ctx.root, day - timedelta(days=1)), "identity state"
+    )
+    silver_rows = read_parquet(ctx.filesystem, silver_key(ctx.root, day), _IDENTITY_COLUMNS)
+    identity = events.identity_day(silver_rows, settings.vessel_mobile_types)
+    changes = events.identity_events(identity, previous, day)
+    for kind, table in (("dark", dark), ("sts", sts), ("identity", changes)):
+        write_parquet(ctx.filesystem, events_key(ctx.root, kind, day), table)
+    state = events.next_identity_state(previous, identity, day)
+    write_parquet(ctx.filesystem, identity_state_key(ctx.root, day), state)
+    return {"rows_events": dark.num_rows + sts.num_rows + changes.num_rows}
+
+
+_EVENT_TABLES = (
+    ("dark", "dark_events"),
+    ("sts", "sts_candidates"),
+    ("identity", "identity_events"),
+)
 
 
 def _load(ctx: Context, day: date) -> dict[str, Any]:
@@ -109,6 +157,9 @@ def _load(ctx: Context, day: date) -> dict[str, Any]:
         raise RuntimeError("DATABASE_URL is not set: cannot load the daily aggregates")
     aggregates = read_parquet(ctx.filesystem, gold_vessel_day_key(ctx.root, day))
     serving.replace_day(ctx.engine, day, aggregates)
+    for kind, table_name in _EVENT_TABLES:
+        table = read_parquet(ctx.filesystem, events_key(ctx.root, kind, day))
+        serving.replace_day_table(ctx.engine, table_name, day, table)
     return {}
 
 
@@ -116,9 +167,13 @@ def _outputs(ctx: Context, day: date) -> dict[str, Callable[[], bool]]:
     return {
         "bronze": lambda: exists(ctx.filesystem, bronze_key(ctx.root, day)),
         "silver": lambda: exists(ctx.filesystem, silver_key(ctx.root, day)),
-        "gold": lambda: (
-            exists(ctx.filesystem, gold_key(ctx.root, day))
-            and exists(ctx.filesystem, gold_vessel_day_key(ctx.root, day))
+        "gold": lambda: all(
+            exists(ctx.filesystem, key(ctx.root, day))
+            for key in (gold_key, gold_vessel_day_key, gold_state_key)
+        ),
+        "events": lambda: (
+            exists(ctx.filesystem, identity_state_key(ctx.root, day))
+            and all(exists(ctx.filesystem, events_key(ctx.root, k, day)) for k, _ in _EVENT_TABLES)
         ),
         "load": lambda: True,
     }
@@ -139,7 +194,13 @@ def process_day(ctx: Context, day: date, force: bool = False) -> dict[str, str]:
     Returns:
         "ran" or "skipped" for each layer.
     """
-    steps = {"bronze": _bronze, "silver": _silver, "gold": _gold, "load": _load}
+    steps = {
+        "bronze": _bronze,
+        "silver": _silver,
+        "gold": _gold,
+        "events": _events,
+        "load": _load,
+    }
     present = _outputs(ctx, day)
     outcome: dict[str, str] = {}
     stale = force

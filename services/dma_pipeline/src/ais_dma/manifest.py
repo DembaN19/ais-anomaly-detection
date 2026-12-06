@@ -7,7 +7,7 @@ from typing import Any
 
 import sqlalchemy as sa
 
-LAYERS = ("bronze", "silver", "gold", "load")
+LAYERS = ("bronze", "silver", "gold", "events", "load")
 
 
 def to_sync_url(url: str) -> str:
@@ -41,6 +41,7 @@ class Manifest:
             sa.Column("rows_quarantined", sa.BigInteger),
             sa.Column("rows_silver", sa.BigInteger),
             sa.Column("rows_gold", sa.BigInteger),
+            sa.Column("rows_events", sa.BigInteger),
             sa.Column("attempts", sa.Integer, nullable=False, server_default="0"),
             sa.Column("last_error", sa.Text),
             sa.Column("code_version", sa.String(40)),

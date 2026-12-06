@@ -54,3 +54,51 @@ def replace_day(engine: sa.Engine, day: date, aggregates: pa.Table) -> int:
         for start in range(0, len(rows), _CHUNK):
             conn.execute(sa.insert(table), rows[start : start + _CHUNK])
     return len(rows)
+
+
+def _sa_type(arrow_type: pa.DataType) -> sa.types.TypeEngine:
+    if pa.types.is_boolean(arrow_type):
+        return sa.Boolean()
+    if pa.types.is_integer(arrow_type):
+        return sa.BigInteger()
+    if pa.types.is_floating(arrow_type):
+        return sa.Float()
+    if pa.types.is_timestamp(arrow_type):
+        return sa.DateTime(timezone=True)
+    if pa.types.is_date(arrow_type):
+        return sa.Date()
+    return sa.Text()
+
+
+def replace_day_table(engine: sa.Engine, name: str, day: date, table: pa.Table) -> int:
+    """Replace the rows of a day in a per-day events table (created from the Arrow schema).
+
+    The table gets a ``day`` column; ``(day, event_id)`` is its primary key, so a day replayed
+    never duplicates an event.
+
+    Args:
+        engine: Synchronous engine of the target database.
+        name: Table name in schema ``ml`` (e.g. ``dark_events``).
+        day: Archive day.
+        table: Events with an ``event_id`` column.
+
+    Returns:
+        The number of rows stored for the day.
+    """
+    schema = "ml" if engine.dialect.name == "postgresql" else None
+    metadata = sa.MetaData(schema=schema)
+    columns = [sa.Column("day", sa.Date, primary_key=True)]
+    for field in table.schema:
+        columns.append(
+            sa.Column(field.name, _sa_type(field.type), primary_key=field.name == "event_id")
+        )
+    target = sa.Table(name, metadata, *columns)
+    with engine.begin() as conn:
+        if schema:
+            conn.execute(sa.text(f"create schema if not exists {schema}"))
+        metadata.create_all(conn)
+        conn.execute(sa.delete(target).where(target.c.day == day))
+        rows = [{"day": day, **row} for row in table.to_pylist()]
+        for start in range(0, len(rows), _CHUNK):
+            conn.execute(sa.insert(target), rows[start : start + _CHUNK])
+    return len(rows)
