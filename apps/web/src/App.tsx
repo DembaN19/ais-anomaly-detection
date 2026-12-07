@@ -9,8 +9,11 @@ import { Kpis } from './components/Kpis';
 import { VesselPanel } from './components/VesselPanel';
 import { ALL_ZONES, ZoneFilter } from './components/ZoneFilter';
 import { AnalyticsView } from './analytics/AnalyticsView';
+import { MlView } from './ml/MlView';
 
-type Tab = 'map' | 'analytics';
+type Tab = 'map' | 'analytics' | 'ml';
+
+const HASHES: Record<Tab, string> = { map: '', analytics: '#analytique', ml: '#gold-ml' };
 
 export default function App() {
   // useShallow: Object.values returns a new array each call, which loops forever in zustand 5.
@@ -23,11 +26,13 @@ export default function App() {
   const [zones, setZones] = useState<ZoneSummary[]>([]);
   const [zoneId, setZoneId] = useState<string>(ALL_ZONES);
   const [zone, setZone] = useState<ZoneFeature | null>(null);
-  // #analytique deep-links to the dashboard.
-  const [tab, setTab] = useState<Tab>(() => (window.location.hash === '#analytique' ? 'analytics' : 'map'));
+  // #analytique and #gold-ml deep-link to their tab.
+  const [tab, setTab] = useState<Tab>(
+    () => (Object.entries(HASHES).find(([, hash]) => hash && hash === window.location.hash)?.[0] as Tab) ?? 'map',
+  );
 
   useEffect(() => {
-    window.history.replaceState(null, '', tab === 'analytics' ? '#analytique' : window.location.pathname);
+    window.history.replaceState(null, '', HASHES[tab] || window.location.pathname);
   }, [tab]);
 
   useEffect(() => {
@@ -68,6 +73,7 @@ export default function App() {
       <nav className="tabs" aria-label="Vues">
         <button className={tab === 'map' ? 'tab active' : 'tab'} aria-pressed={tab === 'map'} onClick={() => setTab('map')}>Carte</button>
         <button className={tab === 'analytics' ? 'tab active' : 'tab'} aria-pressed={tab === 'analytics'} onClick={() => setTab('analytics')}>Analytique</button>
+        <button className={tab === 'ml' ? 'tab active' : 'tab'} aria-pressed={tab === 'ml'} onClick={() => setTab('ml')}>Gold ML</button>
       </nav>
       <ZoneFilter zones={zones} value={zoneId} onChange={setZoneId} />
       <div className="badge">{zone ? `${shown.length} / ${vessels.length}` : vessels.length} navires</div>
@@ -77,6 +83,7 @@ export default function App() {
       <AISMap vessels={shown} zone={zone} />
       {tab === 'map' && <VesselPanel />}
       {tab === 'analytics' && <div className="analytics-layer"><AnalyticsView zone={zone} onSelectVessel={showVessel} /></div>}
+      {tab === 'ml' && <div className="analytics-layer"><MlView onSelectVessel={showVessel} /></div>}
     </main>
   </div>;
 }

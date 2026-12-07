@@ -1,7 +1,9 @@
 # Gold ML — audit de l'existant et plan (cahier des charges v2.0)
 
-Statut : **étape 0 (audit) et début de l'étape 1 (vérification des sources)**. Aucun code applicatif
-n'est modifié par ce document. Il doit être validé avant l'étape 2 (prototype).
+Statut : **en cours de réalisation** — l'avancement est suivi au §5 (mis à jour à chaque livraison).
+Décisions validées le 2026-12-03 : [`docs/cdc-v2/00-audit-et-plan.md`](../cdc-v2/00-audit-et-plan.md) §4 ;
+sources vérifiées : [`docs/cdc-v2/01-sources.md`](../cdc-v2/01-sources.md) ; exploitation :
+[`docs/runbooks/gold-ml-dma.md`](../runbooks/gold-ml-dma.md).
 
 Objectif demandé : le pipeline traite **d'abord tout l'historique AIS (2025–2026)**, puis **tourne chaque
 jour** pour enrichir la table **Gold ML**.
@@ -30,30 +32,24 @@ La source du cahier des charges (`aisdata.ais.dk`, Danish Maritime Authority) co
 permet de les faire coexister, mais le Gold ML DMA doit porter une colonne `source` et ses propres zones.
 À confirmer : le Gold ML est-il un second jeu de données à côté du temps réel, ou le remplace-t-il ?
 
-## 3. Source AIS DMA — ce qui est vérifié et ce qui ne l'est pas
+## 3. Source AIS DMA — vérifiée (étape 1, 2026-12-03)
 
-Vérifié par recherche (sources secondaires, pas encore par téléchargement réel) :
+Détail et preuves : [`docs/cdc-v2/01-sources.md`](../cdc-v2/01-sources.md). En bref :
 
-- archives ZIP contenant un CSV par jour (mensuelles jusqu'en 2024-02, quotidiennes ensuite) ;
-- plusieurs dialectes de CSV ont existé (22 ou 26 colonnes ; séparateur virgule ou point-virgule ; virgule décimale
-  pour certaines périodes) → le parseur doit détecter le dialecte **par fichier** ;
-- le CSV contient des colonnes absentes de `AIS_POSITION_SCHEMA` : Type of mobile, ROT, Callsign, Ship type,
-  Cargo type, Width, Length, Type of position fixing device, Data source type, Size A–D ;
-- valeurs sentinelles à traiter (lat 91, lon 181, heading 511, IMO « Unknown »).
+- bucket S3 public `aisdata.ais.dk` : un ZIP par jour `aisdk-YYYY-MM-DD.zip` ; du 2025-01-01 au
+  2025-02-26 sous le préfixe `2025/`, ensuite à la racine (URL par défaut du pipeline) ;
+- 699 jours 2025-01-01 → 2026-11-30 sans trou, 455 Go compressés, ~2,3 To de CSV ;
+- CSV UTF-8, virgule, **point décimal**, en-tête `# Timestamp,…,A,B,C,D`, horodatage UTC (déduit du
+  passage à l'heure d'été) ; ETag et `CRC64NVME` publiés par S3 (conservés dans le manifeste).
 
-**Non vérifié** : la page d'index `http://aisdata.ais.dk/` ne renvoie pas de listing exploitable depuis mon
-environnement, et je n'ai pas pu télécharger un ZIP réel. Le nommage exact, les URL, l'encodage, la taille
-réelle de 2025–2026 (le cahier annonce 2,3 To) sont donc à valider (étape 1) depuis une machine ayant accès
-au réseau, avec `curl -I` sur un ZIP et un échantillon d'une journée.
-
-## 4. Architecture proposée (à valider)
+## 4. Architecture (validée, avec les écarts ci-dessous)
 
 Principe : **un seul code de traitement par jour, deux modes de déclenchement**.
 
 ```text
-DMA ZIP (jour J) -> Bronze : ZIP original + manifeste (checksum, taille, date, statut)
+DMA ZIP (jour J) -> Bronze : ZIP vérifié en temporaire + manifeste (sha256, ETag, CRC64NVME) — ZIP non conservé (D3)
                  -> Silver : Parquet jour (types, unités UTC, dédoublonnage, qualité, quarantaine)
-                 -> Météo  : ERA5 / Copernicus Marine (snapshot Bronze, jointure Silver -> Gold)
+                 -> Météo  : Open-Meteo ERA5 + Marine (cache mensuel par cellule, jointure Gold, sans futur)
                  -> Gold ML: Parquet partitionné par jour (features, indicateurs, scores, provenance)
                  -> Postgres : agrégats compacts par navire/jour pour l'API, dbt et le tableau de bord
 ```
@@ -85,33 +81,78 @@ Choix structurants proposés :
    restent des colonnes distinctes. Aucune colonne ne qualifie un navire d'illicite ; le pavillon n'entre jamais
    seul dans un score.
 
-## 5. Plan par étapes (rappel cahier §14) et état
+## 5. Suivi d'avancement (mis à jour à chaque livraison)
 
-| Étape | Contenu | État |
+Légende : ✅ fait et testé · 🟡 partiel · ⬜ à faire.
+
+| Étape | Contenu | État | Livré / reste |
+|---|---|---|---|
+| 0 | Audit | ✅ | Ce document + `docs/cdc-v2/00-audit-et-plan.md` |
+| 1 | Vérification des sources | ✅ | `docs/cdc-v2/01-sources.md` : DMA, Open-Meteo, UK / OFAC / OpenSanctions |
+| 2 | Prototype 1 jour + météo | ✅ | Silver/Gold/événements ; URL vérifiées, ZIP non conservé, empreintes S3 ; météo ERA5 + Marine ; benchmark réel du 2025-03-01 (§5.1) |
+| 3 | Backfill 2025–2026 + DAG quotidien | ✅ code / ⬜ exécution | DAGs `ais_dma_backfill` / `ais_dma_daily`, reprise par manifeste, ré-enrichissement météo des jours `partial` ; le backfill complet reste à lancer |
+| 4 | Référentiels et événements | ✅ | Coupures AIS, candidats STS, identité ✅ ; snapshots UK / OFAC / OpenSanctions + rapprochement IMO / MMSI / nom + revue humaine ✅ (`referentials.py`, `sanctions.py`, DAG `ais_referentials`) ; STS filtrés ; sortie par navire à dimensions séparées `ml.vessel_risk_profile` ✅ |
+| 5 | Modèles (Isolation Forest, LSTM, fusion météo) | ✅ code / ⬜ entraînement réel | Features navire-heure, Isolation Forest (stabilité, seuil de validation), LSTM-AE et encodeur à attention, comparaison AIS seul / AIS + météo (`ml/`) ; **reste : entraîner sur l'historique réel** |
+| 6 | SHAP et KPI | ✅ | SHAP global et local ; `ml.kpi_daily` et `ml.kpi_sanctions` avec dénominateurs ; revue humaine (CLI) ; API `/api/v1/ml/*` et onglet « Gold ML » du front |
+| 7 | Production (artefacts, registre, rollback) | ✅ | Artefacts immuables par zone, version épinglée, prédiction de référence au chargement, `rescore`, MLflow (suivi + Model Registry, service compose) |
+
+### 5.1 Benchmark réel — 2025-03-01 (code `dma-2`, avant météo et features)
+
+| Mesure | Valeur |
+|---|---|
+| ZIP | 629 Mo, téléchargé en 65 min (réseau du poste ~90 Ko/s via VPN, pas le code) |
+| Lignes lues / doublons / quarantaine / Silver | 18 977 895 / 8 582 195 (45 %, réception multiple) / 453 336 / 10 395 700 |
+| Gold (observations, navires Class A/B) | 9 822 447 lignes, 3 315 navires |
+| Durées | Silver 71 s · Gold 18 s · événements 5 s · chargement Postgres 2 s |
+| Mémoire maximale | 3,5 Go |
+| Taille par jour | Silver 102 Mo · **Gold observations 389 Mo** · agrégats < 1 Mo |
+| Événements | 2 147 coupures AIS · **16 352 candidats STS** · 5 481 événements d'identité |
+
+Conclusions :
+- le débit permet le backfill (≈ 2 min de calcul par jour hors téléchargement) ;
+- **stockage** : 699 jours × (389 + 102) Mo ≈ **340 Go**, au-delà des ~290 Go libres → traité
+  (décision du 2026-12-06) : seul le compact est gardé, le détail est purgé une fois le jour complet
+  et rejoué depuis l'archive si besoin ;
+- **STS** : trop de candidats (ports, mouillages) → traité : exclusion marquée (statut déclaré, zones
+  portuaires déduites de l'AIS) ; 3 747 candidats non exclus sur 16 352.
+
+### Journal
+
+| Date | Étape | Livraison |
 |---|---|---|
-| 0 | Audit | **Fait (ce document)** |
-| 1 | Vérification des sources : listing DMA, ZIP/CSV réels, ERA5 / Copernicus Marine / Open-Meteo, référentiels officiels de sanctions | **Partielle** : à finir avec accès réseau |
-| 2 | Prototype sur 1 journée complète : benchmark débit, décompression, parsing, jointure météo, taille des features | À faire après validation |
-| 3 | Backfill 2025–2026 + DAG quotidien | À faire |
-| 4 | Référentiels et événements (identité, sanctions, dark AIS, spoofing, STS) | À faire |
-| 5 | Modèles : Isolation Forest, LSTM/Attention, fusion météo | À faire |
-| 6 | SHAP et KPI | À faire |
-| 7 | Production : artefacts, registre, rollback, documentation | À faire |
+| 2026-12-03 | 0–1 | Audit, décisions D1–D4, vérification des sources |
+| 2026-12-06 | 2–4 | Pipeline DMA (Bronze → Silver → Gold → Postgres), DAGs backfill / quotidien, événements |
+| 2026-12-06 | 2 | URL vérifiées par défaut (préfixe `2025/` avant le 2025-02-27), ZIP non conservé (D3, `DMA_KEEP_ARCHIVES` pour l'inverse), ETag/CRC64NVME au manifeste, migration automatique des colonnes du manifeste, couche `weather` (Open-Meteo ERA5 + Marine) |
+| 2026-12-06 | 7 | Pile Docker complète démarrée et vérifiée : Airflow (DAGs DMA / ML / référentiels sans erreur d'import, torch 2.15 CPU, MLflow 3.18, `verify-source` OK), API, front, MLflow joignable depuis Airflow, MinIO |
+| 2026-12-06 | 7 | Builds Docker robustes aux réseaux lents (cache pip/npm, délais, nouvelles tentatives), image MLflow construite depuis PyPI (ghcr.io injoignable derrière le VPN), procédure « Lancer le Gold ML complet » au runbook, zone rapide `danish_waters_q1_2025` ; images api / ingestion / hot-state / bronze-writer / web construites, Airflow et MLflow en cours au moment du push |
+| 2026-12-06 | 6 | API `/api/v1/ml` (statut, KPI, navires par dimension, preuves d'un navire) et onglet « Gold ML » ; plafond de fenêtres de séquences par jour (mémoire) |
+| 2026-12-06 | 4–6 | `ml.vessel_risk_profile` (dimensions séparées), `ml.kpi_daily`, `ml.kpi_sanctions`, `cli risk-profile`, tâches `risk_profile` des DAGs |
+| 2026-12-06 | 3 | Purge du détail (Silver, Gold observation, météo jointe) des jours complets, rejeu automatique depuis l'archive si une couche de détail doit être refaite |
+| 2026-12-06 | 4 | Candidats STS : exclusion marquée (déclarés à quai / au mouillage, zones portuaires déduites des navires amarrés), détecteur v2 ; colonnes ajoutées automatiquement aux tables Postgres |
+| 2026-12-06 | 2 | Benchmark réel d'une journée : débit OK, stockage et STS à traiter (§5.1) |
+| 2026-12-06 | 5–7 | Extra `ml` (scikit-learn, shap, torch CPU, mlflow-skinny), couches `features` / `score`, Isolation Forest + SHAP, séquences LSTM / attention, registre d'artefacts + MLflow, DAG `ais_ml_training` |
+| 2026-12-06 | 4 | Snapshots de sanctions (UK 693 navires, OFAC 1 570, OpenSanctions : désignations UE/ONU/CA/CH séparées des signalements tiers et des détentions), rapprochement explicable, revue humaine en ajout seul, DAG `ais_referentials` |
 
 ## 6. Risques et limites identifiés
 
-- Volume : 2,3 To ne tient pas dans PostgreSQL ; la capacité disque du MinIO cible est à confirmer.
+- Volume : 2,3 To ne tient pas dans PostgreSQL ; le Gold observation (389 Mo/jour mesurés) dépasse le
+  disque disponible sur 699 jours (§5.1).
 - Latence ERA5 : la météo la plus récente peut manquer ; d'où le re-enrichissement des derniers jours.
+- Quota Open-Meteo gratuit (10 000 appels/jour, chaque point compte) : le cache mensuel par cellule
+  limite les appels, mais le backfill peut épuiser le quota ; les jours restent alors `partial`
+  et sont repris par `cli refresh-weather`.
 - Couverture : une coupure AIS près des côtes danoises peut refléter la couverture des récepteurs, pas un
   comportement ; les indicateurs `dark` doivent porter ce contexte.
-- Sanctions : le seed actuel est vide ; aucun rapprochement ne peut être produit tant que des snapshots
-  officiels (autorité, date d'effet, empreinte) ne sont pas importés.
+- Sanctions : rapprochement sur le dernier snapshot seulement (pas de statut historique) ; l'OFAC ne
+  date pas ses désignations ; les noms seuls donnent beaucoup de faux positifs (revue obligatoire).
 - Labels : aucune vérité terrain n'existe dans le dépôt ; aucune accuracy ne sera publiée sans labels fiables.
-- Dépendances ML lourdes à ajouter à l'image Airflow (taille, version Python 3.11).
+- Dépendances ML lourdes dans l'image Airflow (torch CPU ~200 Mo) ; image et service MLflow non
+  testés en Docker à ce stade.
 
-## 7. Décisions à valider avant l'étape 2
+## 7. Décisions (validées le 2026-12-03, détail dans `docs/cdc-v2/00-audit-et-plan.md` §4)
 
-1. Géographie : second jeu de données DMA (eaux danoises) à côté du temps réel Corne de l'Afrique, ou périmètre unique ?
-2. Stockage cible de l'historique : capacité et emplacement (MinIO local, serveur UTT, S3).
-3. Moteur de traitement : DuckDB/Polars par jour (proposé) ou Spark.
-4. Emplacement du Gold ML : Parquet sur MinIO (proposé) + agrégats Postgres.
+1. Géographie : second jeu de données DMA (eaux danoises) pour le ML, paramétré par zone et source ;
+   le temps réel couvre toutes les zones.
+2. Stockage : les ZIP/CSV ne sont **pas** conservés (D3) ; manifeste + Parquet Silver/Gold sur MinIO.
+3. Moteur : pyarrow jour par jour, sans Spark.
+4. Gold ML : Parquet sur MinIO + agrégats Postgres (schéma `ml`).

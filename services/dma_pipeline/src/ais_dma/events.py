@@ -20,7 +20,8 @@ import pyarrow.compute as pc
 from services.dma_pipeline.src.ais_dma import silver
 from services.dma_pipeline.src.ais_dma.gold import haversine_m
 
-DETECTOR_VERSION = "1"
+DETECTOR_VERSION = "2"
+STATIONARY_STATUSES = ("Moored", "At anchor")
 SOURCE = "dma_ais"
 IDENTITY_FIELDS = ("name", "callsign", "imo", "ship_type")
 _UTC = pa.timestamp("us", tz="UTC")
@@ -62,6 +63,10 @@ STS_SCHEMA = pa.schema(
         ("mean_latitude", pa.float64()),
         ("mean_longitude", pa.float64()),
         ("max_sog_kn", pa.float64()),
+        ("stationary_share", pa.float64()),
+        ("in_port_area", pa.bool_()),
+        ("excluded", pa.bool_()),
+        ("exclusion_reason", pa.string()),
         *_PROVENANCE,
     ]
 )
@@ -320,10 +325,114 @@ def sts_candidates(
         "mean_latitude": runs["lat_mean"],
         "mean_longitude": runs["lon_mean"],
         "max_sog_kn": runs["sog_max"],
+        "stationary_share": pa.nulls(m, pa.float64()),
+        "in_port_area": pa.nulls(m, pa.bool_()),
+        "excluded": pa.repeat(False, m),
+        "exclusion_reason": pa.nulls(m, pa.string()),
         **_provenance("sts_candidate", params, m),
     }
     arrays = [pc.cast(columns[f.name], f.type) for f in STS_SCHEMA]
     return pa.Table.from_arrays(arrays, schema=STS_SCHEMA).sort_by("start_ts")
+
+
+def port_cells(features: pa.Table, cell_deg: float, min_vessels: int) -> set[tuple[int, int]]:
+    """Grid cells where at least ``min_vessels`` distinct vessels declared "Moored" that day.
+
+    No port list covers the Danish waters in the repository, so port areas are taken from the
+    AIS itself: a quay is where several vessels report being moored.
+
+    Args:
+        features: Gold rows with mmsi, latitude, longitude and nav_status.
+        cell_deg: Cell size in degrees (0.01 is about 1 km).
+        min_vessels: Distinct moored vessels needed to call a cell a port area.
+
+    Returns:
+        The (row, column) indices of the port cells.
+    """
+    moored = features.filter(pc.fill_null(pc.equal(features["nav_status"], "Moored"), False))
+    if moored.num_rows == 0:
+        return set()
+    cells = (
+        pa.table(
+            {
+                "i": pc.cast(pc.floor(pc.divide(moored["latitude"], cell_deg)), pa.int64()),
+                "j": pc.cast(pc.floor(pc.divide(moored["longitude"], cell_deg)), pa.int64()),
+                "mmsi": moored["mmsi"],
+            }
+        )
+        .group_by(["i", "j"])
+        .aggregate([("mmsi", "count_distinct")])
+    )
+    busy = cells.filter(pc.greater_equal(cells["mmsi_count_distinct"], min_vessels))
+    return set(zip(busy["i"].to_pylist(), busy["j"].to_pylist(), strict=True))
+
+
+def _stationary_bins(features: pa.Table, bin_s: int) -> set[tuple[int, int]]:
+    """(mmsi, bin) where the vessel declared itself moored or at anchor."""
+    flag = pc.is_in(features["nav_status"], value_set=pa.array(list(STATIONARY_STATUSES)))
+    rows = features.filter(pc.fill_null(flag, False))
+    bins = pc.divide(pc.cast(rows["ts_utc"], pa.int64()), bin_s * 1_000_000)
+    return set(zip(rows["mmsi"].to_pylist(), bins.to_pylist(), strict=True))
+
+
+def classify_sts(
+    candidates: pa.Table,
+    features: pa.Table,
+    *,
+    bin_s: int,
+    max_stationary_share: float,
+    ports: set[tuple[int, int]],
+    cell_deg: float,
+) -> pa.Table:
+    """Mark the candidates explained by a declared stop or a port area (kept, never deleted).
+
+    ``stationary_share`` is the share of the candidate's time bins in which either vessel
+    declared "Moored" or "At anchor"; ``in_port_area`` tells whether the mean position is in or
+    next to a port cell. A declared status can be false: both values are kept so a reviewer
+    can still look at an excluded candidate.
+
+    Args:
+        candidates: Output of ``sts_candidates``.
+        features: Gold rows of the day (mmsi, ts_utc, nav_status).
+        bin_s: Bin size used by the detector.
+        max_stationary_share: Share above which the candidate is excluded.
+        ports: Output of ``port_cells``.
+        cell_deg: Cell size of ``ports``.
+
+    Returns:
+        The candidates with ``stationary_share``, ``in_port_area``, ``excluded`` and
+        ``exclusion_reason`` filled.
+    """
+    if candidates.num_rows == 0:
+        return candidates
+    stationary = _stationary_bins(features, bin_s)
+    shares, in_port, excluded, reasons = [], [], [], []
+    for row in candidates.to_pylist():
+        first = int(row["start_ts"].timestamp()) // bin_s
+        last = int(row["end_ts"].timestamp()) // bin_s - 1
+        bins = range(first, last + 1)
+        hits = sum(
+            1 for b in bins if (row["mmsi_a"], b) in stationary or (row["mmsi_b"], b) in stationary
+        )
+        share = hits / len(bins) if len(bins) else 0.0
+        i = math.floor(row["mean_latitude"] / cell_deg)
+        j = math.floor(row["mean_longitude"] / cell_deg)
+        port = any((i + di, j + dj) in ports for di in (-1, 0, 1) for dj in (-1, 0, 1))
+        reason = None
+        if share > max_stationary_share:
+            reason = "declared_moored_or_at_anchor"
+        elif port:
+            reason = "port_area"
+        shares.append(share)
+        in_port.append(port)
+        excluded.append(reason is not None)
+        reasons.append(reason)
+    table = candidates
+    for name, values in (("stationary_share", shares), ("in_port_area", in_port),
+                         ("excluded", excluded), ("exclusion_reason", reasons)):  # fmt: skip
+        index = table.schema.get_field_index(name)
+        table = table.set_column(index, name, pa.array(values, table.schema.field(name).type))
+    return table
 
 
 def identity_day(silver_rows: pa.Table, mobile_types: tuple[str, ...]) -> pa.Table:

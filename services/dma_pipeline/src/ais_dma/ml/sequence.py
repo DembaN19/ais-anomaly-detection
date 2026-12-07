@@ -1,0 +1,236 @@
+"""Sequence autoencoders on vessel-hour windows (cahier §8.2-8.3): LSTM or attention encoder.
+
+A window is the ``window`` hours of one vessel ending at the hour being scored, so the score
+of hour h only uses hours <= h. Hours without messages are zero-filled and flagged by a mask
+channel; the loss ignores them. The score of a window is the reconstruction error of its
+last hour (the one being scored). Two inputs are compared on the same windows: AIS features
+only, and AIS + weather concatenated (early fusion); attention is the alternative encoder.
+Scaling statistics are learnt on the training period only and stored with the model.
+"""
+
+from __future__ import annotations
+
+import io
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from typing import Any
+
+import numpy as np
+import pyarrow as pa
+
+MODEL_NAME = "sequence"
+ARCHITECTURES = ("lstm", "attention")
+
+
+@dataclass
+class Scaler:
+    """Robust per-feature scaling learnt on training rows."""
+
+    median: np.ndarray
+    scale: np.ndarray
+
+    @classmethod
+    def fit(cls, rows: np.ndarray) -> Scaler:
+        """Median and inter-quartile range of each column (1 where the range is 0 or NaN)."""
+        median = np.nan_to_num(np.nanmedian(rows, axis=0))
+        q75, q25 = np.nanpercentile(rows, [75, 25], axis=0)
+        scale = np.nan_to_num(q75 - q25, nan=1.0)
+        scale[scale == 0] = 1.0
+        return cls(median, scale)
+
+    def transform(self, rows: np.ndarray) -> np.ndarray:
+        """Scaled values, clipped to +-10, NaN -> 0."""
+        scaled = (rows - self.median) / self.scale
+        return np.clip(np.nan_to_num(scaled, nan=0.0), -10.0, 10.0)
+
+
+def build_windows(
+    table: pa.Table, feature_names: list[str], window: int, hours: list[datetime] | None = None
+) -> tuple[np.ndarray, np.ndarray, list[tuple[int, datetime]]]:
+    """Windows of ``window`` hours ending at each observed hour of each vessel.
+
+    Args:
+        table: Vessel-hour rows (mmsi, hour_ts, features), possibly over several days.
+        feature_names: Feature columns, in order.
+        window: Window length in hours.
+        hours: If given, only windows ending at these hours are built (the scored day).
+
+    Returns:
+        Values (n, window, f) with NaN for absent hours, mask (n, window) of present hours,
+        and the (mmsi, hour) of each window end.
+    """
+    rows = table.select(["mmsi", "hour_ts", *feature_names]).to_pylist()
+    by_vessel: dict[int, dict[datetime, list]] = {}
+    for row in rows:
+        by_vessel.setdefault(row["mmsi"], {})[row["hour_ts"]] = [row[f] for f in feature_names]
+    wanted = set(hours) if hours is not None else None
+    values, masks, keys = [], [], []
+    width = len(feature_names)
+    for mmsi in sorted(by_vessel):
+        series = by_vessel[mmsi]
+        for end in sorted(series):
+            if wanted is not None and end not in wanted:
+                continue
+            steps = [end - timedelta(hours=window - 1 - k) for k in range(window)]
+            block = [series.get(step, [None] * width) for step in steps]
+            values.append(np.array(block, dtype=np.float64))
+            masks.append(np.array([step in series for step in steps], dtype=np.float32))
+            keys.append((mmsi, end))
+    if not values:
+        empty = np.zeros((0, window, width))
+        return empty, np.zeros((0, window), np.float32), []
+    return np.stack(values), np.stack(masks), keys
+
+
+def _torch_model(arch: str, n_inputs: int, hidden: int, window: int) -> Any:
+    """Autoencoder module: input (batch, window, n_inputs + 1 mask) -> (batch, window, n_inputs)."""
+    import torch
+    from torch import nn
+
+    class LstmAutoencoder(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.encoder = nn.LSTM(n_inputs + 1, hidden, batch_first=True)
+            self.decoder = nn.LSTM(hidden, hidden, batch_first=True)
+            self.head = nn.Linear(hidden, n_inputs)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            _, (state, _) = self.encoder(x)
+            repeated = state[-1].unsqueeze(1).repeat(1, x.shape[1], 1)
+            decoded, _ = self.decoder(repeated)
+            return self.head(decoded)
+
+    class AttentionAutoencoder(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.embed = nn.Linear(n_inputs + 1, hidden)
+            self.position = nn.Parameter(torch.zeros(1, window, hidden))
+            layer = nn.TransformerEncoderLayer(
+                hidden, nhead=4, dim_feedforward=2 * hidden, batch_first=True, dropout=0.1
+            )
+            self.encoder = nn.TransformerEncoder(layer, num_layers=2)
+            self.bottleneck = nn.Linear(hidden, max(4, hidden // 4))
+            self.head = nn.Sequential(nn.Linear(max(4, hidden // 4), hidden), nn.ReLU(),
+                                      nn.Linear(hidden, n_inputs))  # fmt: skip
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            encoded = self.encoder(self.embed(x) + self.position)
+            return self.head(self.bottleneck(encoded))
+
+    if arch not in ARCHITECTURES:
+        raise ValueError(f"arch must be one of {ARCHITECTURES}")
+    return LstmAutoencoder() if arch == "lstm" else AttentionAutoencoder()
+
+
+def _inputs(values: np.ndarray, masks: np.ndarray, scaler: Scaler) -> tuple[Any, Any, Any]:
+    """Model input (scaled values + mask channel), targets and the loss weights."""
+    import torch
+
+    n, window, width = values.shape
+    scaled = scaler.transform(values.reshape(-1, width)).reshape(n, window, width)
+    weights = (~np.isnan(values)).astype(np.float32) * masks[:, :, None]
+    x = np.concatenate([scaled, masks[:, :, None]], axis=2).astype(np.float32)
+    return (
+        torch.from_numpy(x),
+        torch.from_numpy(scaled.astype(np.float32)),
+        torch.from_numpy(weights),
+    )
+
+
+@dataclass
+class SequenceModel:
+    """A trained autoencoder with everything needed to score."""
+
+    arch: str
+    feature_names: list[str]
+    window: int
+    hidden: int
+    scaler: Scaler
+    module: Any
+
+    def score(self, values: np.ndarray, masks: np.ndarray) -> np.ndarray:
+        """Reconstruction error of the last hour of each window (mean over its features)."""
+        import torch
+
+        if len(values) == 0:
+            return np.zeros(0)
+        x, target, weights = _inputs(values, masks, self.scaler)
+        self.module.eval()
+        with torch.no_grad():
+            error = (self.module(x) - target) ** 2 * weights
+        last, last_w = error[:, -1, :], weights[:, -1, :]
+        return (last.sum(dim=1) / last_w.sum(dim=1).clamp(min=1.0)).numpy().astype(np.float64)
+
+
+def fit(
+    values: np.ndarray,
+    masks: np.ndarray,
+    feature_names: list[str],
+    arch: str,
+    hidden: int = 32,
+    epochs: int = 5,
+    batch_size: int = 512,
+    seed: int = 0,
+) -> SequenceModel:
+    """Train an autoencoder on training windows (masked MSE over present values).
+
+    Args:
+        values: Windows (n, window, f), NaN where absent.
+        masks: Present hours (n, window).
+        feature_names: Feature order.
+        arch: "lstm" or "attention".
+        hidden: Hidden size.
+        epochs: Passes over the data.
+        batch_size: Mini-batch size.
+        seed: Random seed (weights and shuffling).
+
+    Returns:
+        The trained model.
+    """
+    import torch
+
+    torch.manual_seed(seed)
+    window, width = values.shape[1], values.shape[2]
+    scaler = Scaler.fit(values[masks.astype(bool)].reshape(-1, width))
+    module = _torch_model(arch, width, hidden, window)
+    x, target, weights = _inputs(values, masks, scaler)
+    optimiser = torch.optim.Adam(module.parameters(), lr=1e-3)
+    generator = torch.Generator().manual_seed(seed)
+    module.train()
+    for _ in range(epochs):
+        order = torch.randperm(len(x), generator=generator)
+        for start in range(0, len(x), batch_size):
+            batch = order[start : start + batch_size]
+            error = (module(x[batch]) - target[batch]) ** 2 * weights[batch]
+            loss = error.sum() / weights[batch].sum().clamp(min=1.0)
+            optimiser.zero_grad()
+            loss.backward()
+            optimiser.step()
+    return SequenceModel(arch, feature_names, window, hidden, scaler, module)
+
+
+def dumps(model: SequenceModel) -> bytes:
+    """Serialise the state dict and the scaler (no pickled code)."""
+    import torch
+
+    buffer = io.BytesIO()
+    torch.save(
+        {
+            "state_dict": model.module.state_dict(),
+            "median": torch.from_numpy(model.scaler.median),
+            "scale": torch.from_numpy(model.scaler.scale),
+        },
+        buffer,
+    )
+    return buffer.getvalue()
+
+
+def loads(content: bytes, arch: str, feature_names: list[str], window: int, hidden: int) -> Any:
+    """Rebuild a model from ``dumps`` output and its metadata (weights only, safe load)."""
+    import torch
+
+    state = torch.load(io.BytesIO(content), weights_only=True)
+    module = _torch_model(arch, len(feature_names), hidden, window)
+    module.load_state_dict(state["state_dict"])
+    scaler = Scaler(state["median"].numpy(), state["scale"].numpy())
+    return SequenceModel(arch, feature_names, window, hidden, scaler, module)

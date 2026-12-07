@@ -10,7 +10,7 @@ from datetime import UTC, date, datetime, timedelta
 
 import sqlalchemy as sa
 
-from services.dma_pipeline.src.ais_dma import pipeline, source
+from services.dma_pipeline.src.ais_dma import pipeline, risk, sanctions_job, serving, source
 from services.dma_pipeline.src.ais_dma.config import DmaSettings
 from services.dma_pipeline.src.ais_dma.io import open_store
 from services.dma_pipeline.src.ais_dma.manifest import Manifest, to_sync_url
@@ -35,6 +35,29 @@ def build_context(settings: DmaSettings) -> pipeline.Context:
     return pipeline.Context(settings, filesystem, root, manifest, engine)
 
 
+def _models_command(ctx: pipeline.Context, args: argparse.Namespace) -> int:
+    """Train a model or list the versions (the ML extra is only imported here)."""
+    from services.dma_pipeline.src.ais_dma.ml import registry, training
+    from services.dma_pipeline.src.ais_dma.ml.zones import load_zone
+
+    zone_id = args.zone or ctx.settings.model_zone
+    if args.command == "models":
+        for model in ("iforest", "sequence"):
+            for version in registry.list_versions(ctx.filesystem, ctx.root, zone_id, model):
+                metadata, _ = registry.load(ctx.filesystem, ctx.root, zone_id, model, version)
+                print(model, version, metadata.created_at, f"threshold={metadata.threshold:.4g}")
+        return 0
+    zone = load_zone(zone_id)
+    if args.command == "train-iforest":
+        metadata = training.train_iforest(ctx, zone, args.version, not args.no_weather)
+    else:
+        metadata = training.train_sequence(
+            ctx, zone, args.version, args.arch, args.window, args.epochs
+        )
+    print(json.dumps(metadata.metrics, indent=2, default=str))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     """Entry point; returns the process exit code."""
     parser = argparse.ArgumentParser(description="DMA Gold ML pipeline")
@@ -51,6 +74,33 @@ def main(argv: list[str] | None = None) -> int:
     back.add_argument("--continue-on-error", action="store_true")
     day_cmd = sub.add_parser("daily", help="process yesterday if the history is contiguous")
     day_cmd.add_argument("--date", type=_day, default=None, help="default: yesterday")
+    refresh = sub.add_parser("refresh-weather", help="redo the days whose weather is partial")
+    refresh.add_argument("--start", type=_day, default=None)
+    refresh.add_argument("--end", type=_day, default=None, help="default: yesterday")
+    sub.add_parser("refresh-referentials", help="snapshot the sanctions / vessel lists")
+    sub.add_parser("match-sanctions", help="match the fleet against the latest snapshot")
+    review = sub.add_parser("review", help="record a human decision on a match")
+    review.add_argument("--match-id", required=True)
+    review.add_argument("--status", required=True, choices=serving.REVIEW_STATUSES)
+    review.add_argument("--reviewer", required=True)
+    review.add_argument("--comment", default=None)
+    train_if = sub.add_parser("train-iforest", help="train a new Isolation Forest version")
+    train_if.add_argument("--version", required=True)
+    train_if.add_argument("--zone", default=None, help="default: DMA_MODEL_ZONE")
+    train_if.add_argument("--no-weather", action="store_true")
+    train_seq = sub.add_parser("train-sequence", help="train a new sequence-model version")
+    train_seq.add_argument("--version", required=True)
+    train_seq.add_argument("--zone", default=None, help="default: DMA_MODEL_ZONE")
+    train_seq.add_argument("--arch", choices=("lstm", "attention"), default="lstm")
+    train_seq.add_argument("--window", type=int, default=24)
+    train_seq.add_argument("--epochs", type=int, default=5)
+    models = sub.add_parser("models", help="list the stored model versions of a zone")
+    models.add_argument("--zone", default=None)
+    rescore = sub.add_parser("rescore", help="score days again with the pinned versions")
+    rescore.add_argument("--start", type=_day, required=True)
+    rescore.add_argument("--end", type=_day, default=None, help="default: yesterday")
+    profile = sub.add_parser("risk-profile", help="rebuild the per-vessel profile and the KPIs")
+    profile.add_argument("--end", type=_day, default=None, help="default: last complete day")
     status = sub.add_parser("status", help="manifest summary")
     status.add_argument("--start", type=_day, default=None)
     status.add_argument("--end", type=_day, default=None)
@@ -82,11 +132,40 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "daily":
         print(pipeline.daily(ctx, args.date or _yesterday()))
         return 0
+    if args.command in {"train-iforest", "train-sequence", "models"}:
+        return _models_command(ctx, args)
+    if args.command == "rescore":
+        result = pipeline.rescore(ctx, args.start, args.end or _yesterday())
+        print({key: len(days) for key, days in result.items()})
+        return 1 if result["failed"] else 0
+    if args.command == "risk-profile":
+        end = args.end or ctx.manifest.last_day_with("load", "ok")
+        if end is None:
+            print("no complete day yet")
+            return 0
+        print(risk.refresh(ctx.engine, end, settings.risk_window_days))
+        return 0
+    if args.command == "refresh-referentials":
+        for snapshot in sanctions_job.refresh_referentials(ctx):
+            print(snapshot.snapshot_id, snapshot.size_bytes, snapshot.sha256)
+        return 0
+    if args.command == "match-sanctions":
+        print(f"matches: {sanctions_job.match_latest(ctx)}")
+        return 0
+    if args.command == "review":
+        serving.record_review(ctx.engine, args.match_id, args.status, args.reviewer, args.comment)
+        return 0
+    if args.command == "refresh-weather":
+        start = args.start or settings.start_date
+        result = pipeline.refresh_weather(ctx, start, args.end or _yesterday())
+        print({str(day): status for day, status in result.items()})
+        return 0
     start, end = args.start or settings.start_date, args.end or _yesterday()
     for row in ctx.manifest.summary(start, end):
         print(
             row["day"], row["bronze_status"], row["silver_status"], row["gold_status"],
-            row["load_status"], row["rows_gold"], row["last_error"] or "",
+            row["events_status"], row["weather_status"], row["load_status"], row["rows_gold"],
+            row["last_error"] or "",
         )  # fmt: skip
     gap = ctx.manifest.first_gap(start, end)
     print(f"first incomplete day: {gap}")

@@ -41,6 +41,12 @@ cloud = [
   "s3fs>=2025.2,<2027",
   "fsspec>=2025.2,<2027"
 ]
+ml = [
+    "mlflow-skinny>=3.9,<4",
+    "scikit-learn>=1.5,<2",
+    "shap>=0.46,<1",
+    "torch>=2.4,<3",
+]
 
 [tool.setuptools.packages.find]
 include = ["services*", "libs*", "storage*"]
@@ -59,3 +65,17 @@ addopts = "-q"
 
 [tool.ruff.lint.flake8-bugbear]
 extend-immutable-calls = ["fastapi.Depends", "fastapi.Query"]
+
+# PyTorch from the CPU-only index (no CUDA): ~200 MB instead of ~2 GB in the Airflow image.
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cpu" }
+
+[tool.uv]
+# shap -> numba -> llvmlite: without a floor the universal resolution falls back to llvmlite
+# 0.36, which only builds on Python < 3.10.
+constraint-dependencies = ["numba>=0.60", "llvmlite>=0.43"]

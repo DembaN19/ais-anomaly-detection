@@ -7,7 +7,7 @@ from typing import Any
 
 import sqlalchemy as sa
 
-LAYERS = ("bronze", "silver", "gold", "events", "load")
+LAYERS = ("bronze", "silver", "gold", "events", "weather", "features", "score", "load")
 
 
 def to_sync_url(url: str) -> str:
@@ -29,6 +29,8 @@ class Manifest:
             sa.Column("url", sa.Text),
             sa.Column("sha256", sa.String(64)),
             sa.Column("size_bytes", sa.BigInteger),
+            sa.Column("etag", sa.Text),
+            sa.Column("crc64nvme", sa.String(32)),
             *(
                 sa.Column(
                     f"{layer}_status", sa.String(16), nullable=False, server_default="pending"
@@ -42,6 +44,11 @@ class Manifest:
             sa.Column("rows_silver", sa.BigInteger),
             sa.Column("rows_gold", sa.BigInteger),
             sa.Column("rows_events", sa.BigInteger),
+            sa.Column("rows_weather_missing", sa.BigInteger),
+            sa.Column("rows_vessel_hours", sa.BigInteger),
+            sa.Column("rows_alerts", sa.BigInteger),
+            sa.Column("model_versions", sa.Text),
+            sa.Column("detail_status", sa.String(8), nullable=False, server_default="kept"),
             sa.Column("attempts", sa.Integer, nullable=False, server_default="0"),
             sa.Column("last_error", sa.Text),
             sa.Column("code_version", sa.String(40)),
@@ -49,11 +56,32 @@ class Manifest:
         )
 
     def ensure(self) -> None:
-        """Create the schema and the table when missing."""
+        """Create the schema and the table when missing, and add the columns of newer layers.
+
+        A manifest created by an older version keeps its rows: missing columns are added
+        with their default (``pending`` for a layer status), so the new layers run on the
+        days already done without downloading them again.
+        """
         with self.engine.begin() as conn:
             if self.schema:
                 conn.execute(sa.text(f"create schema if not exists {self.schema}"))
             self.metadata.create_all(conn)
+            present = {
+                column["name"]
+                for column in sa.inspect(conn).get_columns(self.table.name, schema=self.schema)
+            }
+            for column in self.table.columns:
+                if column.name not in present:
+                    conn.execute(sa.text(self._add_column_sql(column)))
+
+    def _add_column_sql(self, column: sa.Column) -> str:
+        """``ALTER TABLE ... ADD COLUMN`` statement for a column missing from the table."""
+        name = f"{self.schema}.{self.table.name}" if self.schema else self.table.name
+        ddl = f"alter table {name} add column {column.name} "
+        ddl += column.type.compile(dialect=self.engine.dialect)
+        if column.server_default is not None:
+            ddl += f" not null default '{column.server_default.arg}'"
+        return ddl
 
     def get(self, day: date) -> dict[str, Any] | None:
         """Return the row of a day, or None."""
@@ -109,6 +137,24 @@ class Manifest:
                 return day
             day += timedelta(days=1)
         return None
+
+    def days_with_status(self, layer: str, status: str, start: date, end: date) -> list[date]:
+        """Days of [start, end] whose ``layer`` has ``status``, oldest first."""
+        column = self.table.c[f"{layer}_status"]
+        query = (
+            sa.select(self.table.c.day)
+            .where(column == status, self.table.c.day >= start, self.table.c.day <= end)
+            .order_by(self.table.c.day)
+        )
+        with self.engine.connect() as conn:
+            return [row[0] for row in conn.execute(query)]
+
+    def last_day_with(self, layer: str, status: str) -> date | None:
+        """Most recent day whose ``layer`` has ``status``, or None."""
+        column = self.table.c[f"{layer}_status"]
+        query = sa.select(sa.func.max(self.table.c.day)).where(column == status)
+        with self.engine.connect() as conn:
+            return conn.execute(query).scalar()
 
     def summary(self, start: date, end: date) -> list[dict[str, Any]]:
         """Rows of the manifest between two days, oldest first."""

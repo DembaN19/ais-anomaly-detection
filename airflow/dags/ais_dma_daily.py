@@ -17,8 +17,15 @@ with DAG(
     default_args={"retries": 6, "retry_delay": timedelta(hours=2)},
     tags=["ais", "ml", "dma"],
 ) as dag:
-    BashOperator(
+    daily = BashOperator(
         task_id="daily",
         bash_command="cd /opt/ais && python -m services.dma_pipeline.src.ais_dma.cli daily",
         execution_timeout=timedelta(hours=6),
     )
+    # Per-vessel profile (separate dimensions) and KPIs over the last DMA_RISK_WINDOW_DAYS.
+    profile = BashOperator(
+        task_id="risk_profile",
+        bash_command="cd /opt/ais && python -m services.dma_pipeline.src.ais_dma.cli risk-profile",
+        retries=1,
+    )
+    daily >> profile

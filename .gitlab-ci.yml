@@ -39,7 +39,8 @@ python-test:
   stage: test
   cache: *pip-cache
   script:
-    - pip install '.[dev]'
+    # extra "ml" for the Gold ML model tests; PyTorch CPU wheels (no CUDA download).
+    - pip install --extra-index-url https://download.pytorch.org/whl/cpu '.[dev,ml]'
     - pytest --cov=libs --cov=services --cov-report=term-missing
 
 frontend-build:
