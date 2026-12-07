@@ -8,11 +8,33 @@ the traffic of another sea.
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
 
-ZONES_DIR = Path(__file__).resolve().parents[5] / "config" / "ml" / "zones"
+_ZONES_RELATIVE = Path("config") / "ml" / "zones"
+
+
+def zones_dir() -> Path:
+    """Folder of the zone files.
+
+    Order: the ``DMA_ZONES_DIR`` environment variable; the repository around this source file;
+    the current directory. The package may be installed under site-packages (the CI runs
+    ``pip install .``), where the path relative to this file does not reach the repository's
+    ``config`` folder; the working directory (the checkout, or ``/opt/ais`` in Airflow) does.
+
+    Returns:
+        The folder to read ``<zone_id>.json`` from.
+    """
+    override = os.environ.get("DMA_ZONES_DIR")
+    if override:
+        return Path(override)
+    candidates = (
+        Path(__file__).resolve().parents[5] / _ZONES_RELATIVE,
+        Path.cwd() / _ZONES_RELATIVE,
+    )
+    return next((path for path in candidates if path.is_dir()), candidates[0])
 
 
 @dataclass(frozen=True)
@@ -61,12 +83,12 @@ def _split(raw: dict) -> Split:
     return Split(date.fromisoformat(raw["start"]), date.fromisoformat(raw["end"]))
 
 
-def load_zone(zone_id: str, directory: Path = ZONES_DIR) -> ZoneConfig:
+def load_zone(zone_id: str, directory: Path | None = None) -> ZoneConfig:
     """Read ``<directory>/<zone_id>.json``.
 
     Args:
         zone_id: Zone identifier.
-        directory: Folder of the zone files.
+        directory: Folder of the zone files (default: see ``zones_dir``).
 
     Returns:
         The zone configuration.
@@ -74,7 +96,8 @@ def load_zone(zone_id: str, directory: Path = ZONES_DIR) -> ZoneConfig:
     Raises:
         ValueError: If the splits overlap or are not in time order (no leakage between them).
     """
-    raw = json.loads((directory / f"{zone_id}.json").read_text(encoding="utf-8"))
+    folder = directory if directory is not None else zones_dir()
+    raw = json.loads((folder / f"{zone_id}.json").read_text(encoding="utf-8"))
     splits = raw["splits"]
     zone = ZoneConfig(
         zone_id=raw["zone_id"],
