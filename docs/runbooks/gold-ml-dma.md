@@ -3,57 +3,201 @@
 Jeu de données **séparé** du temps réel Corne de l'Afrique : archives AIS de l'autorité maritime
 danoise (eaux danoises) pour le ML. Plan et décisions : `docs/architecture/gold-ml-audit-et-plan.md`.
 
-## Ce qui est livré (sans météo)
+Mention obligatoire de la source (conditions DMA) : *Contains data from the Danish Maritime
+Authority that is used in accordance with the conditions for the use of Danish public data.*
+Météo : Open-Meteo (CC BY 4.0, usage non commercial).
 
-Bronze (ZIP d'origine + checksum) -> Silver (Parquet typé UTC, drapeaux qualité, doublons retirés)
+## Lancer le Gold ML complet (données + modèles)
+
+0. **Ressources Docker** : un jour DMA demande ~3,5 Go de RAM en pointe, en plus du reste de la
+   pile. Avec Colima : `colima stop && colima start --cpu 6 --memory 10`. Prévoir ~1 Go libre dans
+   la VM pour l'archive du jour (supprimée ensuite) ; le compact garde quelques Mo par jour.
+1. **Démarrer** : `docker compose up -d --build` (ne pas utiliser `down -v`, qui efface MinIO et
+   Postgres, ni `--no-cache`, qui retélécharge toutes les dépendances).
+2. **Historique** : Airflow (`http://localhost:8080`) → DAG `ais_dma_backfill` → *Trigger* (paramètres
+   `start` / `end` facultatifs). Il reprend seul après une interruption. Suivi :
+   `docker compose exec airflow-scheduler bash -c "cd /opt/ais && python -m services.dma_pipeline.src.ais_dma.cli status"`
+   ou `http://localhost:8000/api/v1/ml/status`. Durée : ~2 min de calcul par jour + le
+   téléchargement (~630 Mo/jour) ; sur une connexion lente (VPN), c'est le téléchargement qui domine.
+3. **Listes de sanctions** : DAG `ais_referentials` → *Trigger* (puis tous les jours à 07:00).
+4. **Entraînement** : DAG `ais_ml_training` → *Trigger* avec `zone`, `version` (ex. `v1`) et `arch`
+   (`lstm` ou `attention`). Zone `danish_waters` : il faut l'historique jusqu'au 2026-11-30.
+   Pour de premiers modèles rapides : backfill du 2025-01-01 au 2025-03-31 seulement, puis zone
+   `danish_waters_q1_2025`. Résultats et comparaison des versions : MLflow `http://localhost:5000`.
+5. **Mise en service des modèles** : dans `.env`, ajouter
+   `DMA_MODEL_ZONE=<zone>`, `DMA_IFOREST_VERSION=<version>`, `DMA_SEQUENCE_VERSION=<version>`,
+   puis `docker compose up -d` (recharge Airflow) et noter l'historique :
+   `docker compose exec airflow-scheduler bash -c "cd /opt/ais && python -m services.dma_pipeline.src.ais_dma.cli rescore --start 2025-01-01 && python -m services.dma_pipeline.src.ais_dma.cli risk-profile"`.
+6. **Quotidien** : dans Airflow, activer `ais_dma_daily` (créé en pause) une fois le backfill fini.
+7. **Résultats** : onglet « Gold ML » de `http://localhost:5173/#gold-ml`, API
+   `http://localhost:8000/api/v1/ml/...`, fichiers dans MinIO (`http://localhost:9001`, bucket `ais`).
+
+## Ce qui est livré
+
+Bronze (ZIP téléchargé en temporaire, vérifié puis supprimé ; empreintes au manifeste)
+-> Silver (Parquet typé UTC, drapeaux qualité, doublons retirés)
 -> Gold ML (Parquet par jour : features cinématiques, coupures, sauts de position)
 -> événements (coupures AIS, candidats STS, indicateurs d'identité)
+-> météo (Open-Meteo ERA5 + Marine jointe à chaque observation, sans fuite du futur)
 -> Postgres (`ml.gold_vessel_day`, `ml.dark_events`, `ml.sts_candidates`, `ml.identity_events`).
-La table `ml.dma_ingestion_manifest` suit chaque jour et chaque couche.
+La table `ml.dma_ingestion_manifest` suit chaque jour et chaque couche ; les colonnes ajoutées
+par une nouvelle version sont créées automatiquement au démarrage (aucun `ALTER` manuel), et les
+jours déjà traités ne calculent que les nouvelles couches, sans retéléchargement.
 
-Pas encore couvert : jointure météo, rapprochement de sanctions, score de risque, modèles et SHAP
-(étapes 1 pour la météo et les référentiels, puis 5 à 7 du cahier des charges).
+Puis `features` (une ligne par navire et par heure, `gold_ml/vessel_hour/`) et `score` (modèles
+épinglés, `gold_ml/scores/`, résumé par navire et par jour dans `ml.vessel_scores_day`).
 
-## Si le manifeste existe déjà (premier déploiement avant l'ajout des événements)
+Puis, après chaque jour et chaque rapprochement (`cli risk-profile`, tâche `risk_profile` des DAGs
+`ais_dma_daily` et `ais_referentials`), sur les `DMA_RISK_WINDOW_DAYS` derniers jours :
 
-`ensure()` ne modifie pas une table existante. Dans ce cas, exécuter une fois :
+- `ml.vessel_risk_profile` : une ligne par navire, **dimensions séparées** — anomalie ML (max et
+  heures en alerte par modèle, variables SHAP), coupures AIS, sauts de position, candidats STS
+  gardés / exclus, événements d'identité, correspondances par nature (sanction avec autorités et
+  confiance, signalement tiers, détention), régime russe, statut de revue, sources. Une
+  correspondance rejetée en revue ne compte plus. Aucune colonne ne qualifie un navire d'illicite.
+- `ml.kpi_daily` : navires observés et notés (dénominateurs), part en alerte ML, coupures, STS
+  gardés / exclus, identité, sauts de position — historique conservé jour par jour.
+- `ml.kpi_sanctions` : correspondances par nature × statut de revue × méthode, avec la taille de la
+  flotte ; « sanction », « signalement tiers » et « régime russe » ne sont jamais additionnés.
+(suivi : `docs/architecture/gold-ml-audit-et-plan.md` §5).
 
-```sql
-alter table ml.dma_ingestion_manifest
-  add column if not exists events_status varchar(16) not null default 'pending',
-  add column if not exists rows_events bigint;
-```
+## Ce qui est conservé (décision du 2026-12-06)
 
-Puis relancer `ais_dma_backfill` : les jours dont la couche `events` n'est pas `ok` sont
-retraités à partir du Gold, sans retéléchargement.
+Un jour complet (toutes les couches `ok` ou `disabled`) ne garde que le compact : `vessel_hour`,
+événements, scores, agrégats `vessel_day`, états de passage et cache météo (quelques Mo/jour).
+Le Silver, le Gold observation et la météo jointe (~490 Mo/jour mesurés) sont supprimés et le
+manifeste passe `detail_status=purged`. Si une couche qui lit ce détail doit être refaite (nouveau
+code de features, `--force`), le jour est rejoué depuis l'archive retéléchargée et vérifiée par son
+SHA-256 ; une re-notation (`rescore`) n'en a pas besoin. Un jour dont la météo est `partial` garde
+son détail jusqu'à ce qu'elle soit complète. `DMA_KEEP_DETAIL=true` garde tout.
 
-## Avant le premier lancement : vérifier la source
+## Source et conservation des archives
 
-Les URL et le nommage des archives n'ont **pas** été vérifiés. Renseigner dans l'environnement :
+La source est vérifiée (`docs/cdc-v2/01-sources.md`) et configurée par défaut : bucket
+`http://aisdata.ais.dk.s3.eu-central-1.amazonaws.com`, préfixe `2025/` jusqu'au 2025-02-26.
+Le ZIP d'un jour est téléchargé dans `DMA_TMP_DIR` (prévoir ~1 Go), vérifié (taille, CRC de
+chaque membre), transformé, puis **supprimé** (décision D3). Le manifeste garde l'URL, la taille,
+le SHA-256, l'ETag et le CRC64NVME publiés par S3. Si Silver doit être reconstruit, l'archive est
+retéléchargée et son SHA-256 comparé au manifeste : une différence arrête le jour (la source a
+changé ; relancer avec `--force` après analyse). `DMA_KEEP_ARCHIVES=true` conserve les ZIP dans
+`bronze_dma/` (455 Go pour 2025–2026).
 
-```bash
-DMA_BASE_URL=<répertoire des archives, vérifié dans le listing>
-DMA_ARCHIVE_PATTERN=aisdk-{day:%Y-%m-%d}.zip   # à ajuster (sous-dossier par année, etc.)
-DMA_START_DATE=2025-01-01
-```
-
-Puis, depuis le conteneur Airflow ou en local :
+Contrôle rapide, puis benchmark d'une journée :
 
 ```bash
 python -m services.dma_pipeline.src.ais_dma.cli verify-source --day 2025-01-01   # HEAD, sans téléchargement
-python -m services.dma_pipeline.src.ais_dma.cli process-day --day 2025-01-01     # 1 jour complet : benchmark
+python -m services.dma_pipeline.src.ais_dma.cli process-day --day 2025-01-01     # 1 jour complet
 ```
 
 Relever sur ce premier jour : durée de chaque couche, taille du ZIP, du Silver et du Gold, mémoire
-maximale, dialecte du CSV (délimiteur, nombre de colonnes), fuseau des horodatages
-(`DMA_SOURCE_TZ`, UTC par défaut, à confirmer dans la documentation de la source), nombre
-d'événements par jour (en particulier les candidats STS, voir les limites).
+maximale, nombre d'événements par jour (en particulier les candidats STS, voir les limites).
+
+## Météo
+
+Pour chaque observation Gold, la valeur horaire de la cellule de grille (`DMA_WEATHER_GRID_DEG`,
+0,25° par défaut, la résolution d'ERA5) valide au début de son heure, donc jamais postérieure au
+message. Chaque ligne de `gold_ml/weather/date=…` garde l'heure de validité, l'écart
+(`weather_lag_s`), la distance au point de grille, la méthode, la version et un indicateur
+`era5_missing` / `marine_missing`. Les valeurs sont mises en cache par source et par mois
+(`bronze_weather/<source>/month=AAAA-MM/`) : une cellule n'est demandée qu'une fois par mois.
+
+- La visibilité n'existe pas en historique (étape 1) : elle n'est pas demandée.
+- ERA5 est publié avec ~5 jours de retard : les heures non publiées ne sont pas mises en cache, le
+  jour est marqué `partial` et le DAG quotidien le reprend pendant `DMA_WEATHER_REFRESH_DAYS`.
+- Sur terre, Marine renvoie des valeurs nulles : la ligne n'est pas `missing`, la valeur est nulle.
+- Quota gratuit (usage non commercial, 10 000 appels/jour, chaque point compte) : en cas de refus,
+  le jour reste `partial` sans bloquer le reste. Reprendre plus tard :
+  `cli refresh-weather --start AAAA-MM-JJ --end AAAA-MM-JJ`.
+- `DMA_WEATHER_SOURCES=` (vide) désactive la météo (statut `disabled`).
+
+## Référentiels et rapprochement de sanctions
+
+DAG `ais_referentials` (07:00, indépendant des DAGs AIS) :
+
+1. `cli refresh-referentials` : télécharge la liste britannique (FCDO), la liste SDN de l'OFAC et
+   OpenSanctions `maritime`. Chaque fichier est conservé tel quel dans
+   `referentials/<source>/date=AAAA-MM-JJ/` avec un `snapshot.json` (autorité, URL, date de
+   récupération, date du rapport, SHA-256) et enregistré dans `ml.referential_snapshots`.
+2. `cli match-sanctions` : rapproche l'état d'identité du dernier jour traité (tous les navires
+   vus depuis le début de l'historique) du dernier snapshot → `ml.sanctions_matches` (table
+   remplacée) et `gold_ml/sanctions_matches/`.
+
+Règles (explicables, dans cet ordre) : IMO identique (confiance 0,95 si les noms concordent,
+sinon 0,8 et revue) ; même MMSI (0,6, revue) ; même nom normalisé si le navire n'émet pas d'IMO
+(0,3, revue). Chaque correspondance garde sa `nature` :
+
+| `nature` | Sens | Origine |
+|---|---|---|
+| `sanction` | Désignation par une autorité nommée (`authority`) | UK, OFAC ; UE (JO), ONU 1718, Canada, Suisse via OpenSanctions |
+| `shadow_fleet_flag` | Classement « flotte fantôme » fait par un tiers : **pas une sanction** | OpenSanctions (`mare.shadow`) |
+| `port_state_detention` | Immobilisation par un contrôle de l'État du port | MoU de Tokyo, mer Noire, Abuja… |
+| `context` | Autre mention (personne d'intérêt, avertissement) | OpenSanctions |
+
+Le statut est celui de la date du snapshot (`snapshot_date`), pas un statut historique ; l'OFAC
+ne publie pas de date de désignation. Les propriétaires / opérateurs / liens (`linked_entities`)
+sont recopiés tels que publiés : aucune affiliation n'est déduite.
+
+Revue humaine (historique en ajout seul, jamais écrasé ; un nouveau snapshot ne l'efface pas car
+`match_id` est stable) :
+
+```bash
+python -m services.dma_pipeline.src.ais_dma.cli review --match-id <id> --status rejected \
+  --reviewer <nom> --comment "coque différente"
+```
+
+Statuts : `confirmed`, `rejected`, `needs_information`, `pending`. La vue
+`ml.sanctions_matches_reviewed` donne chaque correspondance avec sa dernière décision.
+
+## Modèles (Isolation Forest, séquences, MLflow)
+
+Configuration par zone : `config/ml/zones/<zone>.json` (source, emprise, périodes
+train < validation < test sans chevauchement, échantillonnage, quantile d'alerte). Une nouvelle
+zone ou source s'ajoute par un fichier, sans toucher au code.
+
+Entraînement (DAG manuel `ais_ml_training`, ou CLI) — il ne change **jamais** ce que le pipeline
+quotidien utilise :
+
+```bash
+cli train-iforest  --zone danish_waters --version if-2026-12-06
+cli train-sequence --zone danish_waters --version seq-2026-12-06 --arch lstm   # ou attention
+cli models --zone danish_waters
+```
+
+- Isolation Forest : plusieurs réglages, gardé celui dont les scores de validation sont les plus
+  stables entre deux graines ; seuil = quantile de validation ; SHAP global dans les métriques,
+  SHAP local (3 variables) pour chaque heure en alerte.
+- Séquences : fenêtres de 24 h se terminant à l'heure notée (jamais d'heure future), heures
+  absentes masquées ; LSTM-AE ou encodeur à attention ; le modèle AIS + météo est comparé au
+  modèle AIS seul sur les mêmes fenêtres (`metrics.ais_only`, `test_alert_jaccard`).
+- **Aucune vérité terrain** : les métriques sont des stabilités, taux d'alerte et erreurs de
+  reconstruction, jamais une précision. Un score élevé signifie « inhabituel », pas « illicite ».
+
+Artefacts : `ml_artifacts/<zone>/<modèle>/<version>/` (fichier du modèle + `metadata.json` :
+ordre des features, seuil, périodes, empreinte des données, versions des bibliothèques,
+prédiction de référence). Une version est immuable.
+
+MLflow (`http://localhost:5000`, service `mlflow` du compose) : chaque entraînement y est
+journalisé (paramètres, métriques, SHAP global, artefacts) et ajouté au modèle enregistré
+`<zone>-<modèle>` (tag `pipeline_version`). C'est l'outil de comparaison des versions ; le
+pipeline quotidien n'en dépend pas. Sans `MLFLOW_TRACKING_URI`, rien n'est journalisé.
+
+Mise en production et retour arrière :
+
+```bash
+DMA_IFOREST_VERSION=if-2026-12-06      # épingler (variables d'environnement d'Airflow)
+DMA_SEQUENCE_VERSION=seq-2026-12-06
+cli rescore --start 2026-06-01         # renoter les jours voulus avec les versions épinglées
+```
+
+Revenir en arrière = remettre l'ancienne version dans la variable puis `rescore`. Au chargement,
+la version est refusée si elle vient d'une autre zone, d'un autre jeu de features, ou si sa
+prédiction de référence ne se reproduit pas (artefact corrompu, bibliothèque changée).
 
 ## Exploitation
 
 1. Déclencher le DAG `ais_dma_backfill` (manuel). Il traite jour après jour, saute les jours
    terminés, s'arrête au premier échec ; le relancer reprend à ce jour.
-2. Suivre : `cli status` (état par jour et premier jour incomplet).
+2. Suivre : `cli status` (état de chaque couche par jour et premier jour incomplet).
 3. Quand le backfill est terminé, **activer** `ais_dma_daily` (créé en pause). Il traite la veille
    chaque jour avec les mêmes tâches, avec 6 reprises espacées de 2 h si l'archive n'est pas publiée.
 4. Si l'historique a un trou, `ais_dma_daily` échoue avec `ContinuityError` et ne traite rien :
@@ -73,8 +217,24 @@ d'événements par jour (en particulier les candidats STS, voir les limites).
 | `DMA_STS_MAX_DISTANCE_M` | 500 | Distance maximale entre deux navires « proches » |
 | `DMA_STS_MAX_SOG_KNOTS` | 3 | Vitesse maximale des deux navires « lents » |
 | `DMA_STS_MIN_DURATION_SECONDS` | 3600 | Durée minimale de proximité pour un candidat |
+| `DMA_STS_MAX_STATIONARY_SHARE` | 0.5 | Part de la durée déclarée à quai / au mouillage au-delà de laquelle un candidat est exclu |
+| `DMA_STS_PORT_CELL_DEG` / `DMA_STS_PORT_MIN_MOORED` | 0.01 / 3 | Zones portuaires déduites des navires amarrés |
 | `DMA_SOURCE_TZ` | UTC | Fuseau des horodatages du CSV |
 | `DMA_TMP_DIR` | système | Dossier du téléchargement temporaire (prévoir la taille d'un ZIP) |
+| `DMA_BASE_URL` | bucket DMA vérifié | Répertoire des archives |
+| `DMA_ARCHIVE_PATTERN` / `DMA_ARCHIVE_LEGACY_PATTERN` | `aisdk-{day:%Y-%m-%d}.zip` / `{day:%Y}/aisdk-…` | Nom d'une archive, récent / ancien |
+| `DMA_ARCHIVE_LEGACY_UNTIL` | 2025-02-26 | Dernier jour publié sous l'ancien nom (vide : jamais) |
+| `DMA_KEEP_DETAIL` | false | Garder Silver, Gold observation et météo jointe des jours complets |
+| `DMA_KEEP_ARCHIVES` | false | Conserver les ZIP dans `bronze_dma/` |
+| `DMA_WEATHER_SOURCES` | `era5,marine` | Sources météo jointes (vide : désactivé) |
+| `DMA_WEATHER_GRID_DEG` | 0.25 | Pas de la grille des cellules météo |
+| `DMA_WEATHER_LAG_DAYS` | 10 | Heures entièrement nulles plus récentes : considérées non publiées |
+| `DMA_RISK_WINDOW_DAYS` | 30 | Fenêtre du profil par navire et des KPI |
+| `DMA_MODEL_ZONE` | `danish_waters` | Zone des modèles qui notent les jours |
+| `DMA_IFOREST_VERSION` / `DMA_SEQUENCE_VERSION` | vide | Versions épinglées (vide : couche `score` désactivée) |
+| `MLFLOW_TRACKING_URI` | `http://mlflow:5000` (compose) | Serveur MLflow ; vide : pas de journalisation |
+| `DMA_REFERENTIAL_SOURCES` | `uk_fcdo,us_ofac_sdn,opensanctions_maritime` | Listes téléchargées |
+| `DMA_WEATHER_REFRESH_DAYS` | 14 | Fenêtre de ré-enrichissement des jours `partial` par le DAG quotidien |
 
 Les seuils sont des réglages de détection, pas des preuves : une coupure, une proximité ou un
 changement de nom n'établit ni intention ni infraction (cahier des charges, §2). Chaque événement
@@ -99,8 +259,13 @@ porte son détecteur, sa version, ses paramètres et sa source.
   l'archive et marqués (`quality_flags`, bit 2).
 - Une coupure peut refléter la couverture des récepteurs, pas le comportement du navire ; une
   coupure de plusieurs mois (navire sorti de la zone) est aussi un événement : filtrer sur `duration_s`.
-- Les candidats STS incluent les navires au mouillage, au port ou en file d'attente : aucune zone
-  d'exclusion (ports, mouillages) n'est encore appliquée, attendre un grand nombre de faux positifs
-  à filtrer. Une proximité qui traverse minuit est coupée en deux candidats.
+- Candidats STS : ils sont **tous conservés**, mais marqués `excluded` avec une raison quand plus
+  de `DMA_STS_MAX_STATIONARY_SHARE` de leur durée l'un des deux navires se déclare « Moored » ou
+  « At anchor » (`declared_moored_or_at_anchor`), ou quand leur position est dans une zone
+  portuaire (`port_area`). Faute de liste de ports danois accessible, une zone portuaire est une
+  cellule (`DMA_STS_PORT_CELL_DEG`, ~1 km) où au moins `DMA_STS_PORT_MIN_MOORED` navires distincts
+  se déclarent amarrés dans la journée. Sur le 2025-03-01 : 16 352 candidats, 3 747 non exclus.
+  Un statut déclaré peut être faux : un candidat exclu reste consultable. Une proximité qui
+  traverse minuit est coupée en deux candidats.
 - Un changement d'identité peut être une erreur de saisie ou un renommage légitime.
 - Un jour est traité en mémoire (Arrow, jamais pandas) : à valider par le benchmark d'un jour.

@@ -1,108 +1,36 @@
-import io
-import zipfile
+from dataclasses import replace
 from datetime import date, timedelta
 
 import httpx
 import pyarrow.parquet as pq
 import pytest
 import sqlalchemy as sa
+from dma_fakes import START, make_csv, make_zip
 
-from services.dma_pipeline.src.ais_dma import pipeline, serving, source
+from services.dma_pipeline.src.ais_dma import pipeline, serving, source, weather
 from services.dma_pipeline.src.ais_dma.config import DmaSettings
-from services.dma_pipeline.src.ais_dma.io import exists, open_store
-from services.dma_pipeline.src.ais_dma.layout import bronze_key, gold_key, silver_key
-from services.dma_pipeline.src.ais_dma.manifest import Manifest, to_sync_url
-
-HEADER = (
-    "# Timestamp,Type of mobile,MMSI,Latitude,Longitude,Navigational status,ROT,SOG,COG,"
-    "Heading,IMO,Callsign,Name,Ship type,Cargo type,Width,Length,"
-    "Type of position fixing device,Draught,Destination,ETA,Data source type,A,B,C,D"
+from services.dma_pipeline.src.ais_dma.io import exists, read_parquet
+from services.dma_pipeline.src.ais_dma.layout import (
+    bronze_key,
+    gold_key,
+    gold_weather_key,
+    silver_key,
+    vessel_hour_key,
 )
-START = date(2025, 3, 1)
-IMOS = {219000002: 9321483}  # a valid IMO of its own, so no two vessels share one
-
-
-def _csv(day: date, rows: list[tuple[str, int, float, str, str]] | None = None) -> bytes:
-    """rows: (hh:mm:ss, mmsi, latitude, name, mobile type); default is the standard day."""
-
-    def row(hms: str, mmsi: int, lat: float, name: str = "TEST", mobile: str = "Class A") -> str:
-        return (
-            f"{day:%d/%m/%Y} {hms},{mobile},{mmsi},{lat},12.0,Under way using engine,0.0,5.0,"
-            f"90.0,90,{IMOS.get(mmsi, 9074729)},OXAB,{name},Cargo,,20,150,GPS,8.5,HAMBURG,,AIS,"
-            f"10,140,5,15"
-        )
-
-    if rows is not None:
-        return "\n".join([HEADER, *(row(*r) for r in rows)]).encode()
-
-    lines = [
-        HEADER,
-        row("00:20:00", 219000001, 55.0),
-        row("23:50:00", 219000001, 55.1),
-        row("12:00:00", 219000002, 56.0),
-        row("12:00:00", 2190000, 56.0, mobile="Base Station"),
-    ]
-    return "\n".join(lines).encode()
-
-
-def _zip(day: date, csv_bytes: bytes | None = None) -> bytes:
-    buffer = io.BytesIO()
-    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
-        archive.writestr(f"aisdk-{day:%Y-%m-%d}.csv", csv_bytes or _csv(day))
-    return buffer.getvalue()
-
-
-class Server:
-    """Fake DMA server: serves the days in ``available`` and counts the requests."""
-
-    def __init__(self, available: set[date]):
-        self.available = available
-        self.requests: list[str] = []
-        self.payload_override: dict[date, httpx.Response] = {}
-
-    def __call__(self, request: httpx.Request) -> httpx.Response:
-        self.requests.append(request.url.path)
-        day = date.fromisoformat(request.url.path.rsplit("aisdk-", 1)[1][:10])
-        if day in self.payload_override:
-            return self.payload_override[day]
-        if day not in self.available:
-            return httpx.Response(404)
-        return httpx.Response(200, content=_zip(day))
-
-
-@pytest.fixture
-def server():
-    return Server({START + timedelta(days=i) for i in range(3)})
-
-
-@pytest.fixture
-def ctx(tmp_path, server):
-    settings = DmaSettings(
-        base_url="http://dma.test/data",
-        start_date=START,
-        backend="local",
-        storage_uri=str(tmp_path / "store"),
-        database_url=f"sqlite:///{tmp_path / 'm.db'}",
-        tmp_dir=str(tmp_path),
-    )
-    filesystem, root = open_store(settings.backend, settings.storage_uri)
-    engine = sa.create_engine(settings.database_url)
-    manifest = Manifest(engine)
-    manifest.ensure()
-    client = httpx.Client(transport=httpx.MockTransport(server))
-    return pipeline.Context(settings, filesystem, root, manifest, engine, client)
+from services.dma_pipeline.src.ais_dma.manifest import Manifest, to_sync_url
 
 
 def _status(ctx, day):
     row = ctx.manifest.get(day)
-    return [row[f"{layer}_status"] for layer in ("bronze", "silver", "gold", "events", "load")]
+    layers = ("bronze", "silver", "gold", "events", "weather", "features", "score", "load")
+    return [row[f"{layer}_status"] for layer in layers]
 
 
 def test_process_day_runs_every_layer_and_records_the_manifest(ctx):
     outcome = pipeline.process_day(ctx, START)
     assert set(outcome.values()) == {"ran"}
     row = ctx.manifest.get(START)
-    assert _status(ctx, START) == ["ok"] * 5
+    assert _status(ctx, START) == ["ok"] * 6 + ["disabled", "ok"]  # no model pinned
     assert row["rows_read"] == 4 and row["rows_silver"] == 4 and row["rows_gold"] == 3
     assert row["events_status"] == "ok" and row["rows_events"] == 1  # one AIS gap
     assert len(row["sha256"]) == 64 and row["size_bytes"] > 0
@@ -127,6 +55,9 @@ def test_missing_output_is_rebuilt_even_if_manifest_says_ok(ctx):
         "silver": "skipped",
         "gold": "ran",
         "events": "ran",
+        "weather": "ran",
+        "features": "ran",
+        "score": "ran",
         "load": "ran",
     }
 
@@ -160,7 +91,7 @@ def test_gold_needs_the_state_left_by_the_previous_day(ctx):
     later = START + timedelta(days=1)
     with pytest.raises(pipeline.MissingPredecessorError):
         pipeline.process_day(ctx, later)
-    assert _status(ctx, later) == ["ok", "ok", "failed", "pending", "pending"]
+    assert _status(ctx, later) == ["ok", "ok", "failed"] + ["pending"] * 5
 
 
 def test_daily_refuses_to_run_past_a_hole_then_works_after_backfill(ctx):
@@ -183,7 +114,7 @@ def test_corrupt_archive_is_rejected_and_never_stored(ctx, server):
 
 def test_truncated_download_is_rejected(ctx, server):
     server.payload_override[START] = httpx.Response(
-        200, content=_zip(START)[:50], headers={"content-length": "5000"}
+        200, content=make_zip(START)[:50], headers={"content-length": "5000"}
     )
     with pytest.raises(source.SourceError, match="expected"):
         pipeline.process_day(ctx, START)
@@ -194,11 +125,64 @@ def test_force_redoes_every_layer(ctx):
     assert set(pipeline.process_day(ctx, START, force=True).values()) == {"ran"}
 
 
-def test_archive_url_requires_a_configured_base():
+def test_archive_url_requires_a_base():
     with pytest.raises(source.SourceError, match="DMA_BASE_URL"):
-        source.archive_url(DmaSettings(), START)
+        source.archive_url(DmaSettings(base_url=""), START)
     settings = DmaSettings(base_url="http://x/y/")
     assert source.archive_url(settings, START) == "http://x/y/aisdk-2025-03-01.zip"
+
+
+@pytest.mark.parametrize(
+    ("day", "path"),
+    [
+        (date(2025, 1, 1), "2025/aisdk-2025-01-01.zip"),
+        (date(2025, 2, 26), "2025/aisdk-2025-02-26.zip"),
+        (date(2025, 2, 27), "aisdk-2025-02-27.zip"),
+    ],
+)
+def test_archive_url_uses_the_year_prefix_up_to_the_verified_switch(day, path):
+    assert source.archive_url(DmaSettings(), day) == f"{DmaSettings().base_url}/{path}"
+
+
+def test_zip_is_not_kept_and_the_scratch_directory_is_emptied(ctx, tmp_path):
+    pipeline.process_day(ctx, START)
+    assert not exists(ctx.filesystem, bronze_key(ctx.root, START))
+    assert not list(tmp_path.glob("dma-*"))
+    row = ctx.manifest.get(START)
+    assert row["etag"] == '"etag-1"' and row["crc64nvme"] == "crc=="
+
+
+def test_zip_is_stored_when_keep_archives_is_set(ctx):
+    ctx.settings = replace(ctx.settings, keep_archives=True)
+    pipeline.process_day(ctx, START)
+    assert exists(ctx.filesystem, bronze_key(ctx.root, START))
+
+
+def test_rebuilding_silver_downloads_again_and_checks_the_sha256(ctx, server):
+    pipeline.process_day(ctx, START)
+    ctx.filesystem.delete_file(silver_key(ctx.root, START))
+    before = len(server.requests)
+    outcome = pipeline.process_day(ctx, START)
+    assert outcome["bronze"] == "skipped" and outcome["silver"] == "ran"
+    assert len(server.requests) == before + 1
+
+    ctx.filesystem.delete_file(silver_key(ctx.root, START))
+    server.payload_override[START] = httpx.Response(
+        200, content=make_zip(START, make_csv(START, []))
+    )
+    with pytest.raises(source.SourceError, match="differs from the manifest"):
+        pipeline.process_day(ctx, START)
+
+
+def test_ensure_adds_the_columns_missing_from_an_older_manifest(tmp_path):
+    engine = sa.create_engine(f"sqlite:///{tmp_path / 'm.db'}")
+    with engine.begin() as conn:
+        conn.execute(sa.text("create table dma_ingestion_manifest (day date primary key)"))
+        conn.execute(sa.text("insert into dma_ingestion_manifest values ('2025-03-01')"))
+    manifest = Manifest(engine)
+    manifest.ensure()
+    row = manifest.get(START)
+    assert row["events_status"] == "pending" and row["etag"] is None and row["attempts"] == 0
 
 
 def test_verify_reports_status_and_size(server):
@@ -255,10 +239,14 @@ def test_silver_partition_is_written_where_the_layout_says(ctx):
 def test_a_vessel_absent_for_days_gives_a_dark_event_and_an_identity_change(ctx, server):
     day2, day3 = START + timedelta(days=1), START + timedelta(days=2)
     server.payload_override[day2] = httpx.Response(
-        200, content=_zip(day2, _csv(day2, [("12:00:00", 219000002, 56.0, "TEST", "Class A")]))
+        200,
+        content=make_zip(day2, make_csv(day2, [("12:00:00", 219000002, 56.0, "TEST", "Class A")])),
     )
     server.payload_override[day3] = httpx.Response(
-        200, content=_zip(day3, _csv(day3, [("05:00:00", 219000001, 55.2, "RENAMED", "Class A")]))
+        200,
+        content=make_zip(
+            day3, make_csv(day3, [("05:00:00", 219000001, 55.2, "RENAMED", "Class A")])
+        ),
     )
     result = pipeline.backfill(ctx, START, day3)
     assert len(result["done"]) == 3 and not result["failed"]
@@ -285,3 +273,79 @@ def test_events_are_replaced_not_duplicated_when_a_day_is_replayed(ctx):
     with ctx.engine.connect() as conn:
         assert conn.execute(sa.text("select count(*) from dark_events")).scalar() == 1
         assert conn.execute(sa.text("select count(*) from gold_vessel_day")).scalar() == 2
+
+
+def test_weather_is_joined_and_cached_per_month(ctx, server):
+    pipeline.process_day(ctx, START)
+    joined = read_parquet(ctx.filesystem, gold_weather_key(ctx.root, START))
+    assert joined.num_rows == ctx.manifest.get(START)["rows_gold"]
+    assert not any(joined["era5_missing"].to_pylist())
+    assert set(joined["wave_height_m"].to_pylist()) == {5.0}
+    assert ctx.manifest.get(START)["weather_status"] == "ok"
+    asked = len(server.weather_requests)
+    assert asked == 2  # one request per source for the whole month
+    pipeline.process_day(ctx, START + timedelta(days=1))
+    assert len(server.weather_requests) == asked  # same cells, month already cached
+
+
+def test_refused_weather_gives_a_partial_day_that_daily_re_enriches(ctx, server, monkeypatch):
+    monkeypatch.setattr(weather.time, "sleep", lambda _s: None)
+    server.weather_status = 429
+    pipeline.backfill(ctx, START, START + timedelta(days=1))
+    assert ctx.manifest.get(START)["weather_status"] == "partial"
+    assert ctx.manifest.get(START)["load_status"] == "ok"  # the day is usable meanwhile
+    assert ctx.manifest.first_gap(START, START + timedelta(days=1)) is None
+
+    server.weather_status = 200
+    pipeline.daily(ctx, START + timedelta(days=2))
+    assert ctx.manifest.get(START)["weather_status"] == "ok"
+    joined = read_parquet(ctx.filesystem, gold_weather_key(ctx.root, START))
+    assert not any(joined["marine_missing"].to_pylist())
+
+
+def test_weather_can_be_disabled(ctx, server):
+    ctx.settings = replace(ctx.settings, weather_sources=())
+    pipeline.process_day(ctx, START)
+    assert ctx.manifest.get(START)["weather_status"] == "disabled"
+    assert not server.weather_requests
+    assert pipeline.process_day(ctx, START)["weather"] == "skipped"
+
+
+@pytest.fixture
+def lean(ctx):
+    ctx.settings = replace(ctx.settings, keep_detail=False)
+    return ctx
+
+
+def test_complete_day_keeps_only_the_compact_outputs(lean):
+    pipeline.process_day(lean, START)
+    for key in (silver_key, gold_key, gold_weather_key):
+        assert not exists(lean.filesystem, key(lean.root, START))
+    assert exists(lean.filesystem, vessel_hour_key(lean.root, START))
+    assert lean.manifest.get(START)["detail_status"] == "purged"
+    assert set(pipeline.process_day(lean, START).values()) == {"skipped"}
+    pipeline.process_day(lean, START + timedelta(days=1))  # next day only needs the states
+
+
+def test_rescoring_a_purged_day_does_not_download_again(lean, server):
+    pipeline.process_day(lean, START)
+    before = len(server.requests)
+    pipeline.rescore(lean, START, START)
+    assert len(server.requests) == before
+
+
+def test_recomputing_a_detail_layer_of_a_purged_day_replays_it_from_the_archive(lean, server):
+    pipeline.process_day(lean, START)
+    lean.manifest.mark(START, features_status="pending")
+    before = len(server.requests)
+    outcome = pipeline.process_day(lean, START)
+    assert len(server.requests) == before + 1 and outcome["silver"] == "ran"
+    assert lean.manifest.get(START)["detail_status"] == "purged"
+
+
+def test_a_day_with_partial_weather_keeps_its_detail(lean, server, monkeypatch):
+    monkeypatch.setattr(weather.time, "sleep", lambda _s: None)
+    server.weather_status = 429
+    pipeline.process_day(lean, START)
+    assert lean.manifest.get(START)["detail_status"] == "kept"
+    assert exists(lean.filesystem, gold_key(lean.root, START))

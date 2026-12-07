@@ -162,3 +162,40 @@ def test_identity_with_no_rows():
     empty = events.identity_day(_identity_rows([]), ("Class A",))
     assert empty.num_rows == 0
     assert events.identity_events(empty, None, DAY).num_rows == 0
+
+
+def _with_status(features, statuses):
+    """Set nav_status per mmsi (others stay null)."""
+    values = [statuses.get(m) for m in features["mmsi"].to_pylist()]
+    index = features.schema.get_field_index("nav_status")
+    return features.set_column(index, "nav_status", pa.array(values, pa.string()))
+
+
+def _classify(features, ports=frozenset()):
+    sts = events.sts_candidates(features)
+    return events.classify_sts(
+        sts, features, bin_s=600, max_stationary_share=0.5, ports=set(ports), cell_deg=0.01
+    ).to_pylist()
+
+
+def test_sts_candidate_at_sea_without_declared_stop_is_kept():
+    (row,) = _classify(_features(_pair(1, 2, 0, 120)))
+    assert not row["excluded"] and row["exclusion_reason"] is None
+    assert row["stationary_share"] == 0.0 and row["in_port_area"] is False
+
+
+def test_sts_candidate_of_a_moored_vessel_is_excluded_but_kept():
+    features = _with_status(_features(_pair(1, 2, 0, 120)), {1: "Moored"})
+    (row,) = _classify(features)
+    assert row["excluded"] and row["exclusion_reason"] == "declared_moored_or_at_anchor"
+    assert row["stationary_share"] == 1.0
+
+
+def test_port_cells_need_several_moored_vessels_and_exclude_candidates_there():
+    spec = _pair(1, 2, 0, 120) + [(m, 0, 55.0, 12.0, 0.0) for m in (10, 11, 12)]
+    features = _with_status(_features(spec), {10: "Moored", 11: "Moored", 12: "Moored"})
+    ports = events.port_cells(features, 0.01, 3)
+    assert ports == {(5500, 1200)}
+    assert events.port_cells(features, 0.01, 4) == set()
+    rows = [r for r in _classify(features, ports) if {r["mmsi_a"], r["mmsi_b"]} == {1, 2}]
+    assert rows[0]["exclusion_reason"] == "port_area" and rows[0]["in_port_area"]

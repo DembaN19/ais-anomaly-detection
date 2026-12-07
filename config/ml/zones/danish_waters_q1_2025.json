@@ -1,0 +1,17 @@
+{
+  "zone_id": "danish_waters_q1_2025",
+  "description": "Eaux danoises, premier trimestre 2025 seulement : premiers modèles sans attendre tout l'historique",
+  "source": "dma_aisdk",
+  "geo_ref": "config/geo/world_eez.geojson#eez-5674",
+  "bbox": [3.0, 53.5, 17.0, 59.0],
+  "weather_sources": ["era5", "marine"],
+  "period": {"start": "2025-01-01", "end": "2025-03-31"},
+  "splits": {
+    "train": {"start": "2025-01-01", "end": "2025-02-28"},
+    "validation": {"start": "2025-03-01", "end": "2025-03-15"},
+    "test": {"start": "2025-03-16", "end": "2025-03-31"}
+  },
+  "max_rows_per_day": 20000,
+  "max_windows_per_day": 500,
+  "alert_quantile": 0.99
+}

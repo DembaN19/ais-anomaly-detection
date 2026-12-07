@@ -1,0 +1,17 @@
+{
+  "zone_id": "danish_waters",
+  "description": "Eaux danoises (Skagerrak, Kattegat, détroits, Baltique occidentale), réseau AIS terrestre de la DMA",
+  "source": "dma_aisdk",
+  "geo_ref": "config/geo/world_eez.geojson#eez-5674",
+  "bbox": [3.0, 53.5, 17.0, 59.0],
+  "weather_sources": ["era5", "marine"],
+  "period": {"start": "2025-01-01", "end": "2026-11-30"},
+  "splits": {
+    "train": {"start": "2025-01-01", "end": "2025-12-31"},
+    "validation": {"start": "2026-01-01", "end": "2026-05-31"},
+    "test": {"start": "2026-06-01", "end": "2026-11-30"}
+  },
+  "max_rows_per_day": 20000,
+  "max_windows_per_day": 500,
+  "alert_quantile": 0.99
+}

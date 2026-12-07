@@ -215,6 +215,19 @@ Branche `38-zones-monde-stockage-froid`.
 - [x] `storage/cold_tier.py` (zstd 19, une partition = un fichier, idempotent) + DAG `ais_bronze_cold_storage` (1/jour)
 - [ ] MR mergée
 
+### [ ] Gold ML DMA (cahier des charges v2)
+Suivi détaillé par étape : `docs/architecture/gold-ml-audit-et-plan.md` §5. Branche `feat/gold-ml-suite`.
+- [x] Étapes 0–1 : audit, décisions D1–D4, sources vérifiées (`docs/cdc-v2/`)
+- [x] Pipeline Bronze → Silver → Gold → événements → Postgres, DAGs backfill / quotidien
+- [x] Source vérifiée par défaut, ZIP non conservé (D3), couche météo Open-Meteo
+- [x] Benchmark réel d'une journée (plan §5.1) : débit OK ; stockage traité (purge du détail) ; STS filtré (16 k → 3,7 k non exclus)
+- [x] Référentiels sanctions + rapprochement IMO / MMSI / nom + revue humaine
+- [x] Sortie par navire à dimensions séparées + KPI (`ml.vessel_risk_profile`, `ml.kpi_*`)
+- [x] Modèles (Isolation Forest, LSTM / attention), SHAP, artefacts versionnés, MLflow
+- [x] API `/api/v1/ml` + onglet « Gold ML »
+- [ ] Exécuter le runbook « Lancer le Gold ML complet » (backfill, sanctions, entraînement, épinglage) sur une meilleure connexion
+- [x] Valider le démarrage Docker complet (image Airflow avec torch, service MLflow)
+
 ---
 
 ## Journal
@@ -226,3 +239,14 @@ Branche `38-zones-monde-stockage-froid`.
 | 2026-10-25 | #20 | `fix/ci-ruff-lint` | `sqlalchemy[asyncio]` (greenlet) + test d'import des services + `uv.lock` |
 | 2026-11-13 | #38 | `38-zones-monde-stockage-froid` | ZEE mondiales filtrables + stockage froid ; ruff, pytest (73), build front, images api/airflow OK en local |
 | 2026-11-14 | #38 | `38-zones-monde-stockage-froid` | Filtre de zone sur l'analytique (API `zone` + PostGIS) ; requêtes vérifiées sur la base locale ; ruff, pytest (85) |
+| 2026-12-06 | Gold ML | `feat/gold-ml-suite` | Source DMA vérifiée par défaut, ZIP non conservé (D3), empreintes S3, couche météo ERA5 + Marine ; ruff, pytest (160) |
+| 2026-12-06 | Gold ML | `feat/gold-ml-suite` | Snapshots UK / OFAC / OpenSanctions, rapprochement explicable, revue humaine, DAG `ais_referentials` ; ruff, pytest (172) |
+| 2026-12-06 | Gold ML | `feat/gold-ml-suite` | Modèles + SHAP + registre + MLflow ; extra `ml` ; ruff, pytest (183) ; Docker non testé |
+| 2026-12-06 | Gold ML | `feat/gold-ml-suite` | Benchmark 2025-03-01 : 71 s Silver, 3,5 Go RAM, Gold 389 Mo/jour, 16 k candidats STS |
+| 2026-12-06 | Gold ML | `feat/gold-ml-suite` | STS : exclusion marquée statut + zones portuaires (16 352 → 3 747 non exclus sur le 2025-03-01) |
+| 2026-12-06 | Gold ML | `feat/gold-ml-suite` | Purge du détail des jours complets (compact seulement), rejeu depuis l'archive ; pytest (190) |
+| 2026-12-06 | Gold ML | `feat/gold-ml-suite` | Profil par navire à dimensions séparées + KPI quotidiens et sanctions ; pytest (193) |
+| 2026-12-06 | Gold ML | `feat/gold-ml-suite` | API `/api/v1/ml` + onglet Gold ML ; pytest (200), vitest (20), build front OK |
+| 2026-12-06 | Gold ML | `feat/gold-ml-suite` | Builds Docker robustes (cache, retries), image MLflow locale, procédure de lancement au runbook ; pytest (201) ; build Airflow/MLflow non terminé au push |
+| 2026-12-06 | Gold ML | `feat/gold-ml-suite` | MR ouverte vers `main` |
+| 2026-12-06 | Gold ML | `feat/gold-ml-suite` | Pile Docker complète vérifiée (Airflow + ML, API, front, MLflow, MinIO) |

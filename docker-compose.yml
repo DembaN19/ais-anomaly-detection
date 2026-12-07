@@ -29,6 +29,8 @@ x-airflow-common: &airflow-common
     AWS_ACCESS_KEY_ID: ${MINIO_ROOT_USER:-minio}
     AWS_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:-minio-password-change-me}
     AWS_REGION: us-east-1
+    # Gold ML trainings are logged and registered there (artifacts uploaded through the server).
+    MLFLOW_TRACKING_URI: http://mlflow:5000
   volumes:
     - ./airflow/dags:/opt/airflow/dags:ro
     - .:/opt/ais
@@ -252,6 +254,27 @@ services:
       airflow-init: {condition: service_completed_successfully}
     command: ["airflow", "dag-processor"]
 
+  # Tracking + Model Registry of the Gold ML versions (UI on :5000). The daily pipeline does not
+  # depend on it: it loads the pinned version from MinIO (docs/runbooks/gold-ml-dma.md).
+  mlflow:
+    restart: unless-stopped
+    image: ais-mlflow:local
+    build: {context: ., dockerfile: docker/mlflow/Dockerfile}
+    environment:
+      TZ: *timezone
+    command:
+      - mlflow
+      - server
+      - --host=0.0.0.0
+      - --port=5000
+      - --backend-store-uri=sqlite:////mlflow/mlflow.db
+      - --serve-artifacts
+      - --artifacts-destination=/mlflow/artifacts
+      # MLflow 3 rejects unknown Host headers: allow the compose name and the host port.
+      - --allowed-hosts=mlflow,mlflow:5000,localhost,localhost:5000,127.0.0.1:5000
+    ports: ["5000:5000"]
+    volumes: ["mlflow_data:/mlflow"]
+
   prometheus:
     restart: unless-stopped
     image: prom/prometheus:v3.5.0
@@ -278,3 +301,4 @@ volumes:
   minio_data:
   airflow_db_data:
   grafana_data:
+  mlflow_data:

@@ -1,7 +1,9 @@
 FROM node:22-alpine AS build
 WORKDIR /app
 COPY package.json .
-RUN npm install
+# npm cache mount kept across rebuilds; long fetch timeout and retries for slow networks.
+RUN --mount=type=cache,target=/root/.npm,sharing=locked \
+    npm install --fetch-timeout=600000 --fetch-retries=6 --no-audit --no-fund
 COPY . .
 ARG VITE_API_URL=http://localhost:8000
 ARG VITE_WS_URL=ws://localhost:8000/ws/ais
