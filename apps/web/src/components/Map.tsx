@@ -4,6 +4,9 @@ import 'maplibre-gl/dist/maplibre-gl.css';
 import type { Vessel, ZoneFeature } from '../domain';
 import { useAISStore } from '../store';
 
+/** Vessel panel width plus its margin (styles.css: .panel). */
+const PANEL_WIDTH = 350;
+
 const NO_ZONE: GeoJSONSourceSpecification['data'] = { type: 'FeatureCollection', features: [] };
 
 export function AISMap({ vessels, zone }: { vessels: Vessel[]; zone: ZoneFeature | null }) {
@@ -43,6 +46,7 @@ export function AISMap({ vessels, zone }: { vessels: Vessel[]; zone: ZoneFeature
         const el = document.createElement('button');
         el.className = 'vessel-marker';
         el.title = `${vessel.vessel_name ?? vessel.mmsi}`;
+        el.setAttribute('aria-label', `Navire ${vessel.vessel_name ?? vessel.mmsi}`);
         el.onclick = () => select(vessel.mmsi);
         marker = new maplibregl.Marker({ element: el })
           .setLngLat([vessel.longitude, vessel.latitude])
@@ -75,13 +79,37 @@ export function AISMap({ vessels, zone }: { vessels: Vessel[]; zone: ZoneFeature
     (map.getSource('zone') as GeoJSONSource).setData(data);
   }, [zone, styleReady]);
 
-  // Center on the selected vessel (e.g. picked from the analytics dashboard).
+  // Mark the selected vessel: distinct marker, drawn above the others. Runs after the
+  // marker effect, so a marker created for a vessel picked on a dashboard is marked too.
   useEffect(() => {
+    for (const [mmsi, marker] of markers.current) {
+      const el = marker.getElement();
+      const selected = mmsi === selectedMmsi;
+      el.classList.toggle('selected', selected);
+      el.setAttribute('aria-pressed', String(selected));
+    }
+  }, [selectedMmsi, vessels]);
+
+  // Center on the selected vessel (clicked on the map or picked from a dashboard), in the
+  // part of the map left visible by the vessel panel on the right.
+  const centered = useRef<number | null>(null);
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+    if (selectedMmsi == null) { centered.current = null; return; }
+    // Once per selection, not on every position update; a vessel loaded after the selection
+    // (dashboard pick) is centered as soon as it arrives.
+    if (centered.current === selectedMmsi) return;
     const vessel = vessels.find(v => v.mmsi === selectedMmsi);
-    if (!mapRef.current || !vessel) return;
-    mapRef.current.flyTo({ center: [vessel.longitude, vessel.latitude], zoom: Math.max(mapRef.current.getZoom(), 7) });
-    // Only when the selection changes, not on every position update of the vessel.
-  }, [selectedMmsi]);
+    if (!vessel) return;
+    centered.current = selectedMmsi;
+    const panel = map.getContainer().clientWidth > 700 ? PANEL_WIDTH : 0;
+    map.flyTo({
+      center: [vessel.longitude, vessel.latitude],
+      zoom: Math.max(map.getZoom(), 9),
+      padding: { top: 0, bottom: 0, left: 0, right: panel },
+    });
+  }, [selectedMmsi, vessels]);
 
   return <div className="map" ref={ref} />;
 }

@@ -66,9 +66,24 @@ def make_csv(day: date, rows: list[tuple[str, int, float, str, str]] | None = No
 
 
 def make_zip(day: date, csv_bytes: bytes | None = None) -> bytes:
+    """Build a day's archive whose bytes depend only on its content.
+
+    The member's timestamp is fixed: with the current time, two downloads of the same day
+    a few seconds apart would differ and fail the manifest's SHA-256 check (flaky CI).
+
+    Args:
+        day: Day the archive covers (names its CSV member).
+        csv_bytes: CSV content; the default day's rows when omitted.
+
+    Returns:
+        The ZIP archive's bytes.
+    """
+    stamp = (day.year, day.month, day.day, 0, 0, 0)
+    member = zipfile.ZipInfo(f"aisdk-{day:%Y-%m-%d}.csv", date_time=stamp)
+    member.compress_type = zipfile.ZIP_DEFLATED
     buffer = io.BytesIO()
-    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
-        archive.writestr(f"aisdk-{day:%Y-%m-%d}.csv", csv_bytes or make_csv(day))
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr(member, csv_bytes or make_csv(day))
     return buffer.getvalue()
 
 

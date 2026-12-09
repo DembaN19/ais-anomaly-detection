@@ -1,3 +1,4 @@
+import time
 from dataclasses import replace
 from datetime import date, timedelta
 
@@ -349,3 +350,12 @@ def test_a_day_with_partial_weather_keeps_its_detail(lean, server, monkeypatch):
     pipeline.process_day(lean, START)
     assert lean.manifest.get(START)["detail_status"] == "kept"
     assert exists(lean.filesystem, gold_key(lean.root, START))
+
+
+def test_fake_archive_is_identical_whatever_the_time_it_is_built(monkeypatch):
+    """Given two builds of the same day's archive, when the clock moved between them,
+    then the bytes (and so the SHA-256 the manifest checks) are identical."""
+    first = make_zip(START)
+    later = time.time() + 3600
+    monkeypatch.setattr(time, "time", lambda: later)
+    assert make_zip(START) == first
