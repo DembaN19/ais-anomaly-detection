@@ -3,6 +3,7 @@ import { useShallow } from 'zustand/react/shallow';
 import { getActiveVessels, getKpis, getVessel, getZone, getZones, connectAIS } from './api';
 import type { ZoneFeature, ZoneSummary } from './domain';
 import { pointInZone } from './geo';
+import { computeKpis } from './kpis';
 import { useAISStore } from './store';
 import { AISMap } from './components/Map';
 import { Kpis } from './components/Kpis';
@@ -23,6 +24,7 @@ export default function App() {
   const setKpis = useAISStore(s => s.setKpis);
   const upsert = useAISStore(s => s.upsert);
   const select = useAISStore(s => s.select);
+  const selectedMmsi = useAISStore(s => s.selectedMmsi);
   const [zones, setZones] = useState<ZoneSummary[]>([]);
   const [zoneId, setZoneId] = useState<string>(ALL_ZONES);
   const [zone, setZone] = useState<ZoneFeature | null>(null);
@@ -61,6 +63,22 @@ export default function App() {
     [vessels, zone],
   );
 
+  // The API's KPIs cover the whole world: with a zone, they are recomputed on its vessels.
+  // The 10 s tick keeps the 15-minute window moving when no message arrives.
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 10000);
+    return () => window.clearInterval(timer);
+  }, []);
+  const shownKpis = useMemo(() => (zone ? computeKpis(shown, now) : kpis), [zone, shown, now, kpis]);
+
+  // A vessel picked outside the zone (from a dashboard) stays on the map while it is selected.
+  const onMap = useMemo(() => {
+    const picked = selectedMmsi != null && !shown.some(v => v.mmsi === selectedMmsi)
+      ? vessels.find(v => v.mmsi === selectedMmsi) : undefined;
+    return picked ? [...shown, picked] : shown;
+  }, [shown, vessels, selectedMmsi]);
+
   // A vessel picked on the dashboard may be older than the live window: load its last
   // known position before showing it on the map.
   const showVessel = useCallback((mmsi: number) => {
@@ -78,9 +96,9 @@ export default function App() {
       <ZoneFilter zones={zones} value={zoneId} onChange={setZoneId} />
       <div className="badge">{zone ? `${shown.length} / ${vessels.length}` : vessels.length} navires</div>
     </header>
-    {tab === 'map' ? <Kpis kpis={kpis} /> : <div />}
+    {tab === 'map' ? <Kpis kpis={shownKpis} scope={zone?.properties.name ?? null} /> : <div />}
     <main>
-      <AISMap vessels={shown} zone={zone} />
+      <AISMap vessels={onMap} zone={zone} />
       {tab === 'map' && <VesselPanel />}
       {tab === 'analytics' && <div className="analytics-layer"><AnalyticsView zone={zone} onSelectVessel={showVessel} /></div>}
       {tab === 'ml' && <div className="analytics-layer"><MlView onSelectVessel={showVessel} /></div>}
