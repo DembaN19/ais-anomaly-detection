@@ -377,7 +377,7 @@ def _purge_detail(ctx: Context, day: date) -> bool:
     """
     record = ctx.manifest.get(day) or {}
     if ctx.settings.keep_detail or any(
-        record.get(f"{layer}_status") not in _DONE for layer in _STEP_ORDER
+        record.get(f"{layer}_status") not in _DONE for layer in STEP_ORDER
     ):
         return False
     for key in _detail_keys(ctx, day):
@@ -416,7 +416,9 @@ def _outputs(ctx: Context, day: date) -> dict[str, Callable[[], bool]]:
     }
 
 
-def process_day(ctx: Context, day: date, force: bool = False) -> dict[str, str]:
+def process_day(
+    ctx: Context, day: date, force: bool = False, one_group: bool = False
+) -> dict[str, str]:
     """Run the missing layers of a day, in order, and record each outcome.
 
     A layer is skipped when the manifest says ok and its output exists; once a layer has run,
@@ -427,9 +429,11 @@ def process_day(ctx: Context, day: date, force: bool = False) -> dict[str, str]:
         ctx: Run context.
         day: Archive day.
         force: Redo every layer, even the ones marked ok.
+        one_group: Stop after the first group of STEP_GROUPS that ran; the later layers are
+            set back to pending so that the next process runs them.
 
     Returns:
-        "ran" or "skipped" for each layer.
+        "ran" or "skipped" for each layer reached.
     """
     steps = {
         "bronze": _bronze,
@@ -444,19 +448,31 @@ def process_day(ctx: Context, day: date, force: bool = False) -> dict[str, str]:
     scratch = Path(tempfile.mkdtemp(prefix="dma-", dir=ctx.settings.tmp_dir))
     ctx.scratch = scratch
     try:
-        return _run_layers(ctx, day, steps, force)
+        return _run_layers(ctx, day, steps, force, one_group)
     finally:
         ctx.archives.pop(day, None)
         ctx.scratch = None
         shutil.rmtree(scratch, ignore_errors=True)
 
 
-_STEP_ORDER = ("bronze", "silver", "gold", "events", "weather", "features", "score", "load")
+STEP_ORDER = ("bronze", "silver", "gold", "events", "weather", "features", "score", "load")
+# Layers run by one process when a day is split across processes. Bronze and Silver stay
+# together: the downloaded ZIP only lives in the process that downloaded it.
+STEP_GROUPS = (
+    ("bronze", "silver"), ("gold",), ("events",), ("weather",), ("features",), ("score",),
+    ("load",),
+)  # fmt: skip
+_GROUP_STARTS = {group[0] for group in STEP_GROUPS}
+DayRunner = Callable[["Context", date, bool], dict[str, str]]
 _DONE = {"ok", "disabled"}  # "partial" (weather not yet published) is redone on every run
 
 
 def _run_layers(
-    ctx: Context, day: date, steps: dict[str, Callable[[Context, date], dict]], force: bool
+    ctx: Context,
+    day: date,
+    steps: dict[str, Callable[[Context, date], dict]],
+    force: bool,
+    one_group: bool = False,
 ) -> dict[str, str]:
     """Run the layers of ``process_day`` in order (see there), then purge the detail."""
     present = _outputs(ctx, day)
@@ -464,7 +480,11 @@ def _run_layers(
     stale = force or _needs_detail_again(ctx, day, present)
     if stale and _purged(ctx, day):
         ctx.manifest.mark(day, detail_status="kept")
-    for layer, step in steps.items():
+    layers = list(steps)
+    for index, (layer, step) in enumerate(steps.items()):
+        if one_group and layer in _GROUP_STARTS and "ran" in outcome.values():
+            ctx.manifest.mark(day, **{f"{later}_status": "pending" for later in layers[index:]})
+            return outcome
         record = ctx.manifest.get(day) or {}
         done = record.get(f"{layer}_status") in _DONE
         if not stale and done and present[layer]():
@@ -497,11 +517,26 @@ def _needs_detail_again(ctx: Context, day: date, present: dict[str, Callable[[],
     if not _purged(ctx, day):
         return False
     record = ctx.manifest.get(day) or {}
-    for layer in _STEP_ORDER:
+    for layer in STEP_ORDER:
         if record.get(f"{layer}_status") in _DONE and present[layer]():
             continue
         return layer in _DETAIL_LAYERS
     return False
+
+
+def is_complete(ctx: Context, day: date) -> bool:
+    """True when every layer of the day is ok (or disabled) and its output is there.
+
+    Args:
+        ctx: Run context.
+        day: Archive day.
+
+    Returns:
+        Whether ``process_day`` would skip every layer of the day.
+    """
+    record = ctx.manifest.get(day) or {}
+    present = _outputs(ctx, day)
+    return all(record.get(f"{layer}_status") in _DONE and present[layer]() for layer in STEP_ORDER)
 
 
 def backfill(
@@ -511,6 +546,7 @@ def backfill(
     *,
     force: bool = False,
     continue_on_error: bool = False,
+    run_day: DayRunner = process_day,
 ) -> dict[str, list[date]]:
     """Process every day of [start, end] in order, resuming from the manifest.
 
@@ -521,6 +557,7 @@ def backfill(
         force: Redo days already complete.
         continue_on_error: Keep going after a failed day (by default the run stops at the
             first failure so the hole stays visible and the next run resumes there).
+        run_day: Processes one day (``process_day`` in this process by default).
 
     Returns:
         The days "done", "skipped" (already complete) and "failed".
@@ -528,8 +565,12 @@ def backfill(
     result: dict[str, list[date]] = {"done": [], "skipped": [], "failed": []}
     day = start
     while day <= end:
+        if not force and is_complete(ctx, day):
+            result["skipped"].append(day)
+            day += timedelta(days=1)
+            continue
         try:
-            outcome = process_day(ctx, day, force=force)
+            outcome = run_day(ctx, day, force)
         except Exception:
             result["failed"].append(day)
             if not continue_on_error:
@@ -544,12 +585,13 @@ def backfill(
     return result
 
 
-def daily(ctx: Context, target: date) -> dict[str, str]:
+def daily(ctx: Context, target: date, run_day: DayRunner = process_day) -> dict[str, str]:
     """Process one day after checking that every earlier day of the history is complete.
 
     Args:
         ctx: Run context.
         target: The day to process (normally yesterday).
+        run_day: Processes one day (``process_day`` in this process by default).
 
     Returns:
         The outcome of each layer for ``target``.
@@ -561,19 +603,22 @@ def daily(ctx: Context, target: date) -> dict[str, str]:
     gap = ctx.manifest.first_gap(ctx.settings.start_date, target - timedelta(days=1))
     if gap is not None:
         raise ContinuityError(f"history incomplete from {gap}: run backfill before daily")
-    outcome = process_day(ctx, target)
+    outcome = run_day(ctx, target, False)
     since = target - timedelta(days=ctx.settings.weather_refresh_days)
-    refresh_weather(ctx, since, target - timedelta(days=1))
+    refresh_weather(ctx, since, target - timedelta(days=1), run_day)
     return outcome
 
 
-def rescore(ctx: Context, start: date, end: date) -> dict[str, list[date]]:
+def rescore(
+    ctx: Context, start: date, end: date, run_day: DayRunner = process_day
+) -> dict[str, list[date]]:
     """Score again [start, end] with the versions pinned now (after a new pin or a rollback).
 
     Args:
         ctx: Run context.
         start: First day (inclusive).
         end: Last day (inclusive).
+        run_day: Processes one day (``process_day`` in this process by default).
 
     Returns:
         The days "done", "skipped" and "failed", as ``backfill``.
@@ -583,16 +628,19 @@ def rescore(ctx: Context, start: date, end: date) -> dict[str, list[date]]:
         if ctx.manifest.get(day):
             ctx.manifest.mark(day, score_status="pending")
         day += timedelta(days=1)
-    return backfill(ctx, start, end, continue_on_error=True)
+    return backfill(ctx, start, end, continue_on_error=True, run_day=run_day)
 
 
-def refresh_weather(ctx: Context, start: date, end: date) -> dict[date, str]:
+def refresh_weather(
+    ctx: Context, start: date, end: date, run_day: DayRunner = process_day
+) -> dict[date, str]:
     """Redo the weather (and the load) of the days of [start, end] whose weather is partial.
 
     Args:
         ctx: Run context.
         start: First day (inclusive).
         end: Last day (inclusive).
+        run_day: Processes one day (``process_day`` in this process by default).
 
     Returns:
         The new weather status of each day retried.
@@ -600,7 +648,7 @@ def refresh_weather(ctx: Context, start: date, end: date) -> dict[date, str]:
     result = {}
     for day in ctx.manifest.days_with_status("weather", "partial", start, end):
         try:
-            process_day(ctx, day)
+            run_day(ctx, day, False)
         except Exception as exc:  # one bad day must not stop the re-enrichment of the others
             logger.error("dma %s weather refresh failed: %s", day, exc)
         result[day] = (ctx.manifest.get(day) or {}).get("weather_status", "failed")

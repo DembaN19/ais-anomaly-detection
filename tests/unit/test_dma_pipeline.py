@@ -126,6 +126,47 @@ def test_force_redoes_every_layer(ctx):
     assert set(pipeline.process_day(ctx, START, force=True).values()) == {"ran"}
 
 
+def test_one_group_at_a_time_completes_the_day_like_a_single_run(ctx):
+    # Given a day never processed
+    calls, outcome = 0, {}
+
+    # When each call runs only the next group of layers
+    while set(outcome) != set(pipeline.STEP_ORDER):
+        outcome.update(pipeline.process_day(ctx, START, one_group=True))
+        calls += 1
+
+    # Then one call per group completes the day exactly as a single run does
+    assert calls == len(pipeline.STEP_GROUPS)
+    assert _status(ctx, START) == ["ok"] * 6 + ["disabled", "ok"]
+    with ctx.engine.connect() as conn:
+        assert conn.execute(sa.text("select count(*) from gold_vessel_day")).scalar() == 2
+
+
+def test_a_group_that_ran_sends_the_later_layers_back_to_pending(ctx):
+    # Given a complete day
+    pipeline.process_day(ctx, START)
+
+    # When its first group is redone on its own
+    outcome = pipeline.process_day(ctx, START, force=True, one_group=True)
+
+    # Then the next process sees every later layer as still to do
+    assert outcome == {"bronze": "ran", "silver": "ran"}
+    assert _status(ctx, START) == ["ok", "ok"] + ["pending"] * 6
+    assert pipeline.process_day(ctx, START, one_group=True) == {
+        "bronze": "skipped", "silver": "skipped", "gold": "ran",
+    }  # fmt: skip
+
+
+def test_backfill_skips_a_complete_day_without_calling_the_day_runner(ctx):
+    pipeline.process_day(ctx, START)
+
+    def must_not_run(*_args: object) -> dict[str, str]:
+        raise AssertionError("a complete day was processed again")
+
+    result = pipeline.backfill(ctx, START, START, run_day=must_not_run)
+    assert result["skipped"] == [START]
+
+
 def test_archive_url_requires_a_base():
     with pytest.raises(source.SourceError, match="DMA_BASE_URL"):
         source.archive_url(DmaSettings(base_url=""), START)
