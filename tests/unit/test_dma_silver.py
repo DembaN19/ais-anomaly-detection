@@ -86,6 +86,35 @@ def test_exact_duplicates_are_removed_and_output_is_sorted():
     assert table["mmsi"].to_pylist() == [219000001, 219002857, 219002857]
 
 
+def test_sort_and_dedup_matches_a_full_sort_on_chunked_keys_with_nulls():
+    import pyarrow as pa
+
+    # Given a table split in chunks, with duplicates across chunks and null keys
+    keys = [
+        (2, 10, 55.0, 12.0), (1, 5, 55.0, 12.0), (2, 10, 55.0, 12.0), (None, 1, 1.0, 1.0),
+        (1, 5, None, 12.0), (1, 5, None, 12.0), (2, 10, 55.0, 12.0), (1, 4, 55.0, 12.0),
+    ]  # fmt: skip
+    key_names = ("mmsi", "ts_utc", "latitude", "longitude")
+    columns = {name: [key[i] for key in keys] for i, name in enumerate(key_names)}
+    whole = pa.table({**columns, "payload": list(range(len(keys)))})
+    chunked = pa.concat_tables([whole.slice(0, 3), whole.slice(3, 2), whole.slice(5)])
+    rows = whole.sort_by([(k, "ascending") for k in key_names]).to_pylist()
+    expected = [
+        row
+        for previous, row in zip([None, *rows], rows, strict=False)
+        if previous is None
+        or any(row[k] is None for k in key_names)
+        or any(row[k] != previous[k] for k in key_names)
+    ]
+
+    # When sorting and de-duplicating without copying the whole table
+    result, dropped = silver._sort_and_drop_duplicates([chunked])
+
+    # Then rows, order and the duplicate count are the same as a full sort
+    assert result.to_pylist() == expected
+    assert dropped == len(rows) - len(expected) == 2
+
+
 def test_malformed_rows_are_counted_not_fatal():
     table, stats = _build("\n".join([HEADER, _row(), "only,three,fields", _row(mmsi="219000002")]))
     assert stats.rows_malformed == 1 and stats.rows_written == 2

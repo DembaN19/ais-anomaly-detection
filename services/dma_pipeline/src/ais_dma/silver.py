@@ -40,6 +40,7 @@ FLAG_COG_SENTINEL = 256
 FLAG_HEADING_SENTINEL = 512
 
 _UTC = pa.timestamp("us", tz="UTC")
+_SORT_KEYS = ("mmsi", "ts_utc", "latitude", "longitude")
 _FLOATS = ("rot", "sog", "cog", "width", "length", "draught")
 _INTS = ("heading", "size_a", "size_b", "size_c", "size_d")
 _STRINGS = (
@@ -309,23 +310,51 @@ def _csv_batches(
     yield from reader
 
 
-def _drop_adjacent_duplicates(table: pa.Table) -> tuple[pa.Table, int]:
-    """Remove rows repeating the previous row on (mmsi, ts_utc, latitude, longitude).
+def _first_of_each_run(keys: pa.Table) -> pa.Array:
+    """Mask keeping the first row of each run of rows with equal keys.
 
-    The table must be sorted on these keys. Rows with a null key are never duplicates.
+    Args:
+        keys: Key columns, sorted. A null key never equals anything, so it starts a run.
+
+    Returns:
+        Boolean array, true for the rows to keep.
     """
-    n = table.num_rows
+    n = keys.num_rows
     if n < 2:
-        return table, 0
+        return pa.array([True] * n, pa.bool_())
     same = None
-    for key in ("mmsi", "ts_utc", "latitude", "longitude"):
-        values = table[key].combine_chunks()
+    for name in keys.column_names:
+        values = keys[name].combine_chunks()
         equal = pc.equal(values.slice(1), values.slice(0, n - 1))
         same = equal if same is None else pc.and_kleene(same, equal)
-    duplicate = pc.fill_null(same, False)
-    keep = pa.concat_arrays([pa.array([True]), pc.invert(duplicate)])
-    kept = table.filter(keep)
-    return kept, n - kept.num_rows
+    return pa.concat_arrays([pa.array([True]), pc.invert(pc.fill_null(same, False))])
+
+
+def _sort_and_drop_duplicates(parts: list[pa.Table]) -> tuple[pa.Table, int]:
+    """Sort rows on (mmsi, ts_utc, latitude, longitude) and drop rows repeating the previous one.
+
+    Same result as ``sort_by`` then a filter, but the table is rebuilt one column at a time,
+    each source column being released once copied. Whole-table copies put the peak at about
+    three times the typed day (9 GB for the 14 M rows of 2025-01-01), and the Airflow worker
+    was killed for lack of memory.
+
+    Args:
+        parts: Typed batches, all with the same schema. The list is emptied, so that the
+            unsorted rows are freed as the sorted table is built.
+
+    Returns:
+        The sorted, de-duplicated table and the number of rows dropped.
+    """
+    table = pa.concat_tables(parts)
+    parts.clear()
+    sort_keys = [(name, "ascending") for name in _SORT_KEYS]
+    order = pc.sort_indices(table.select(list(_SORT_KEYS)), sort_keys=sort_keys)
+    order = order.filter(_first_of_each_run(table.select(list(_SORT_KEYS)).take(order)))
+    schema, n_rows = table.schema, table.num_rows
+    columns = {name: table.column(name) for name in schema.names}
+    del table
+    sorted_columns = [columns.pop(name).take(order) for name in schema.names]
+    return pa.Table.from_arrays(sorted_columns, schema=schema), n_rows - len(order)
 
 
 def build_silver(
@@ -348,17 +377,16 @@ def build_silver(
     parts = []
     for batch in _csv_batches(stream, dialect, malformed):
         stats.rows_read += batch.num_rows
-        parts.append(_silver_batch(batch, day, source_tz))
-    table = pa.concat_tables(parts) if parts else SILVER_SCHEMA.empty_table()
-    table = table.sort_by(
-        [
-            ("mmsi", "ascending"),
-            ("ts_utc", "ascending"),
-            ("latitude", "ascending"),
-            ("longitude", "ascending"),
-        ]
-    )
-    table, stats.rows_duplicate = _drop_adjacent_duplicates(table)
+        # Most duplicates sit in the same block (one message heard by several stations):
+        # dropping them here keeps the whole typed day smaller in memory.
+        typed, dropped = _sort_and_drop_duplicates([_silver_batch(batch, day, source_tz)])
+        stats.rows_duplicate += dropped
+        parts.append(typed)
+    if parts:
+        table, dropped = _sort_and_drop_duplicates(parts)
+        stats.rows_duplicate += dropped
+    else:
+        table = SILVER_SCHEMA.empty_table()
     stats.rows_malformed = malformed[0]
     stats.rows_written = table.num_rows
     stats.rows_quarantined = pc.sum(table["is_quarantined"].cast(pa.int64())).as_py() or 0

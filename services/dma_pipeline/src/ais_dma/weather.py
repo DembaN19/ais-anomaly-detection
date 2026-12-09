@@ -25,7 +25,7 @@ import httpx
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from services.dma_pipeline.src.ais_dma.gold import haversine_m
+from services.dma_pipeline.src.ais_dma.gold import haversine_m, mmsi_ranges, rows_in_mmsi_range
 
 WEATHER_VERSION = "1"
 METHOD = "nearest_grid_cell_previous_hour"
@@ -317,17 +317,44 @@ def fetch_window(day: date, last_hour: int | None, today: date) -> tuple[date, d
     return first, min(last, today)
 
 
-def join_weather(keys: pa.Table, caches: dict[str, pa.Table]) -> pa.Table:
+def join_weather(
+    keys: pa.Table, caches: dict[str, pa.Table], max_rows: int = 1_000_000
+) -> pa.Table:
     """Attach to every observation the values valid at the start of its hour.
+
+    The join runs on contiguous MMSI ranges and the pieces are put back in order: each join
+    copies the observations, and on a whole day (8 M rows) the Airflow worker ran out of
+    memory.
 
     Args:
         keys: Output of ``observation_keys``.
         caches: Cached rows per source name (covering the hours of the day).
+        max_rows: Observations joined together, at most (one vessel is never split).
 
     Returns:
         One row per observation, sorted by (mmsi, ts_utc): keys, ``weather_valid_ts``,
         ``weather_lag_s``, then per source its distance to the grid point, its variables and
         ``<source>_missing``; and the method and version.
+    """
+    if keys.num_rows <= max_rows:
+        return _join_slice(keys, caches)
+    return pa.concat_tables(
+        [
+            _join_slice(rows_in_mmsi_range(keys, first, last), caches)
+            for first, last in mmsi_ranges(keys["mmsi"], max_rows)
+        ]
+    )
+
+
+def _join_slice(keys: pa.Table, caches: dict[str, pa.Table]) -> pa.Table:
+    """Weather join of a set of observations in one pass (see ``join_weather``).
+
+    Args:
+        keys: Output of ``observation_keys``, or a part of it.
+        caches: Cached rows per source name.
+
+    Returns:
+        The joined rows, sorted by (mmsi, ts_utc).
     """
     table = keys
     for name, cache in caches.items():

@@ -128,17 +128,87 @@ def _previous(values: pa.Array) -> pa.Array:
     return pa.concat_arrays([pa.nulls(1, values.type), values.slice(0, len(values) - 1)])
 
 
+def mmsi_ranges(mmsi: pa.ChunkedArray, max_rows: int) -> list[tuple[int, int]]:
+    """Cut the MMSIs of a day into contiguous ranges of about ``max_rows`` rows each.
+
+    Args:
+        mmsi: MMSI of every row (no null).
+        max_rows: Rows from which a range is closed; one vessel is never split.
+
+    Returns:
+        Ascending (first, last) MMSI pairs, both inclusive.
+    """
+    counts = pc.value_counts(mmsi)
+    order = pc.sort_indices(counts.field("values"))
+    values = counts.field("values").take(order).to_pylist()
+    sizes = counts.field("counts").take(order).to_pylist()
+    ranges: list[tuple[int, int]] = []
+    start, total = None, 0
+    for value, size in zip(values, sizes, strict=True):
+        start = value if start is None else start
+        total += size
+        if total >= max_rows:
+            ranges.append((start, value))
+            start, total = None, 0
+    if start is not None:
+        ranges.append((start, values[-1]))
+    return ranges
+
+
+def rows_in_mmsi_range(table: pa.Table, first: int, last: int) -> pa.Table:
+    """Rows of ``table`` whose MMSI lies in [first, last]."""
+    mmsi = table["mmsi"]
+    return table.filter(pc.and_(pc.greater_equal(mmsi, first), pc.less_equal(mmsi, last)))
+
+
 def compute_features(
     rows: pa.Table,
     carry: pa.Table | None,
     gap_threshold_s: int,
     jump_speed_knots: float,
+    max_rows: int = 1_000_000,
 ) -> pa.Table:
     """Compute the observation-level features of a day.
+
+    A feature only looks at the previous message of the same vessel, so the day is computed
+    by contiguous MMSI ranges and the pieces put back in order: on a whole day at once the
+    intermediate arrays took 6.5 GB (7.8 M rows on 2025-01-01), past the Airflow worker.
 
     Args:
         rows: Vessel rows of the day (see ``select_vessel_rows``).
         carry: Last message per vessel of the previous day, or None for the first day.
+        gap_threshold_s: Silence from which a message is flagged ``is_ais_gap``.
+        jump_speed_knots: Calculated speed from which a message is flagged ``is_position_jump``.
+        max_rows: Rows computed together, at most (one vessel is never split).
+
+    Returns:
+        A table with FEATURE_SCHEMA, sorted by (mmsi, ts_utc), carry rows excluded.
+    """
+    if rows.num_rows <= max_rows:
+        return _features_of(rows, carry, gap_threshold_s, jump_speed_knots)
+    parts = [
+        _features_of(
+            rows_in_mmsi_range(rows, first, last),
+            None if carry is None else rows_in_mmsi_range(carry, first, last),
+            gap_threshold_s,
+            jump_speed_knots,
+        )
+        for first, last in mmsi_ranges(rows["mmsi"], max_rows)
+    ]
+    return pa.concat_tables(parts)
+
+
+def _features_of(
+    rows: pa.Table,
+    carry: pa.Table | None,
+    gap_threshold_s: int,
+    jump_speed_knots: float,
+) -> pa.Table:
+    """Features of a set of whole vessels, in one pass (see ``compute_features``).
+
+    Args:
+        rows: Vessel rows, every message of each vessel present.
+        carry: Last message per vessel of the previous day, or None.
         gap_threshold_s: Silence from which a message is flagged ``is_ais_gap``.
         jump_speed_knots: Calculated speed from which a message is flagged ``is_position_jump``.
 
