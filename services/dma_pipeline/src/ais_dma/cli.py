@@ -53,7 +53,7 @@ class ChildProcessDayRunner:
     def __call__(
         self, ctx: pipeline.Context | None, day: date, force: bool = False
     ) -> dict[str, str]:
-        """Run the groups of a day, one child process each, until every layer is reached.
+        """Run each group of a day once, in order, in its own child process.
 
         Args:
             ctx: Context of the parent; unused, each child builds its own.
@@ -65,22 +65,20 @@ class ChildProcessDayRunner:
             "ran" or "skipped" for each layer.
 
         Raises:
-            subprocess.CalledProcessError: If a child fails or is killed.
-            RuntimeError: If a child reaches no new layer.
+            subprocess.CalledProcessError: If a child fails or is killed (the later groups
+                are then not run).
         """
         outcome: dict[str, str] = {}
-        while set(outcome) != set(pipeline.STEP_ORDER):
-            reached = self._run_group(day, force and not outcome)
-            if not set(reached) - set(outcome):
-                raise RuntimeError(f"{day}: no progress after {sorted(outcome)}")
-            outcome.update(reached)
+        for group in range(len(pipeline.STEP_GROUPS)):
+            outcome.update(self._run_group(day, group, force and group == 0))
         return outcome
 
-    def _run_group(self, day: date, force: bool) -> dict[str, str]:
-        """Run the next group of layers of a day in a child process.
+    def _run_group(self, day: date, group: int, force: bool) -> dict[str, str]:
+        """Run one group of layers of a day in a child process.
 
         Args:
             day: Archive day.
+            group: Index of the group in ``pipeline.STEP_GROUPS``.
             force: Pass ``--force`` to the child.
 
         Returns:
@@ -88,7 +86,7 @@ class ChildProcessDayRunner:
         """
         command = [
             self.python, "-m", "services.dma_pipeline.src.ais_dma.cli", "process-day",
-            "--one-group", *(["--force"] if force else []), "--day", day.isoformat(),
+            "--group", str(group), *(["--force"] if force else []), "--day", day.isoformat(),
         ]  # fmt: skip
         completed = self.run(command, check=True, stdout=subprocess.PIPE, text=True)
         return json.loads(completed.stdout.strip().splitlines()[-1])
@@ -137,7 +135,7 @@ def main(argv: list[str] | None = None) -> int:
     one = sub.add_parser("process-day", help="run the missing layers of one day")
     one.add_argument("--day", type=_day, required=True)
     one.add_argument("--force", action="store_true")
-    one.add_argument("--one-group", action="store_true", help="run only the next step group")
+    one.add_argument("--group", type=int, default=None, help="run only this step group")
     back = sub.add_parser("backfill", help="process the whole history, resuming")
     back.add_argument("--start", type=_day, default=None)
     back.add_argument("--end", type=_day, default=None, help="default: yesterday")
@@ -187,7 +185,7 @@ def main(argv: list[str] | None = None) -> int:
 
     ctx = build_context(settings)
     if args.command == "process-day":
-        outcome = pipeline.process_day(ctx, args.day, force=args.force, one_group=args.one_group)
+        outcome = pipeline.process_day(ctx, args.day, force=args.force, group=args.group)
         print(json.dumps(outcome))
         return 0
     if args.command == "backfill":

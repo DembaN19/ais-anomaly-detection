@@ -417,7 +417,7 @@ def _outputs(ctx: Context, day: date) -> dict[str, Callable[[], bool]]:
 
 
 def process_day(
-    ctx: Context, day: date, force: bool = False, one_group: bool = False
+    ctx: Context, day: date, force: bool = False, group: int | None = None
 ) -> dict[str, str]:
     """Run the missing layers of a day, in order, and record each outcome.
 
@@ -429,11 +429,12 @@ def process_day(
         ctx: Run context.
         day: Archive day.
         force: Redo every layer, even the ones marked ok.
-        one_group: Stop after the first group of STEP_GROUPS that ran; the later layers are
-            set back to pending so that the next process runs them.
+        group: Index in STEP_GROUPS of the only layers to run (None: all of them). When a
+            layer of the group runs, the layers after the group are set back to pending, so
+            that the processes of the next groups run them.
 
     Returns:
-        "ran" or "skipped" for each layer reached.
+        "ran" or "skipped" for each layer of the day, or of the group.
     """
     steps = {
         "bronze": _bronze,
@@ -448,7 +449,9 @@ def process_day(
     scratch = Path(tempfile.mkdtemp(prefix="dma-", dir=ctx.settings.tmp_dir))
     ctx.scratch = scratch
     try:
-        return _run_layers(ctx, day, steps, force, one_group)
+        if group is not None:
+            steps = {layer: steps[layer] for layer in STEP_GROUPS[group]}
+        return _run_layers(ctx, day, steps, force)
     finally:
         ctx.archives.pop(day, None)
         ctx.scratch = None
@@ -462,7 +465,6 @@ STEP_GROUPS = (
     ("bronze", "silver"), ("gold",), ("events",), ("weather",), ("features",), ("score",),
     ("load",),
 )  # fmt: skip
-_GROUP_STARTS = {group[0] for group in STEP_GROUPS}
 DayRunner = Callable[["Context", date, bool], dict[str, str]]
 _DONE = {"ok", "disabled"}  # "partial" (weather not yet published) is redone on every run
 
@@ -472,7 +474,6 @@ def _run_layers(
     day: date,
     steps: dict[str, Callable[[Context, date], dict]],
     force: bool,
-    one_group: bool = False,
 ) -> dict[str, str]:
     """Run the layers of ``process_day`` in order (see there), then purge the detail."""
     present = _outputs(ctx, day)
@@ -480,11 +481,7 @@ def _run_layers(
     stale = force or _needs_detail_again(ctx, day, present)
     if stale and _purged(ctx, day):
         ctx.manifest.mark(day, detail_status="kept")
-    layers = list(steps)
-    for index, (layer, step) in enumerate(steps.items()):
-        if one_group and layer in _GROUP_STARTS and "ran" in outcome.values():
-            ctx.manifest.mark(day, **{f"{later}_status": "pending" for later in layers[index:]})
-            return outcome
+    for layer, step in steps.items():
         record = ctx.manifest.get(day) or {}
         done = record.get(f"{layer}_status") in _DONE
         if not stale and done and present[layer]():
@@ -507,6 +504,11 @@ def _run_layers(
             day, last_error=None, code_version=CODE_VERSION, **{f"{layer}_status": status}, **fields
         )
         outcome[layer] = "ran"
+    later = STEP_ORDER[STEP_ORDER.index(layer) + 1 :]
+    if stale and later and len(steps) < len(STEP_ORDER):
+        # Run as one group of a day split across processes: the later groups must redo
+        # their layers, and only the manifest tells their processes so.
+        ctx.manifest.mark(day, **{f"{name}_status": "pending" for name in later})
     _purge_detail(ctx, day)
     return outcome
 

@@ -29,7 +29,7 @@ def _groups(state: str) -> list[dict[str, str]]:
     return [dict.fromkeys(group, state) for group in pipeline.STEP_GROUPS]
 
 
-def test_each_group_runs_in_its_own_process_until_the_day_is_complete():
+def test_each_group_runs_once_in_its_own_process():
     # Given a child process per group of layers
     run = FakeRun(_groups("ran"))
     runner = cli.ChildProcessDayRunner(python="py", run=run)
@@ -37,10 +37,11 @@ def test_each_group_runs_in_its_own_process_until_the_day_is_complete():
     # When a day is processed
     outcome = runner(None, DAY)
 
-    # Then there was one process per group, each asked for one group only
-    assert len(run.commands) == len(pipeline.STEP_GROUPS)
-    assert all(command[0] == "py" and "--one-group" in command for command in run.commands)
-    assert all(command[-2:] == ["--day", "2025-01-03"] for command in run.commands)
+    # Then there was one process per group, in order, each told which group to run
+    groups = [command[command.index("--group") + 1] for command in run.commands]
+    assert groups == [str(i) for i in range(len(pipeline.STEP_GROUPS))]
+    assert all(command[0] == "py" and command[-2:] == ["--day", "2025-01-03"]
+               for command in run.commands)  # fmt: skip
     assert outcome == dict.fromkeys(pipeline.STEP_ORDER, "ran")
 
 
@@ -52,14 +53,8 @@ def test_force_is_only_given_to_the_first_process():
     )
 
 
-def test_a_killed_child_fails_the_day():
+def test_a_killed_child_fails_the_day_and_stops_the_later_groups():
     run = FakeRun(_groups("ran"), fail_at=2)
     with pytest.raises(subprocess.CalledProcessError):
         cli.ChildProcessDayRunner(python="py", run=run)(None, DAY)
     assert len(run.commands) == 2
-
-
-def test_a_child_that_makes_no_progress_stops_the_day():
-    run = FakeRun([{"bronze": "skipped", "silver": "skipped"}] * 2)
-    with pytest.raises(RuntimeError, match="no progress"):
-        cli.ChildProcessDayRunner(python="py", run=run)(None, DAY)

@@ -126,17 +126,16 @@ def test_force_redoes_every_layer(ctx):
     assert set(pipeline.process_day(ctx, START, force=True).values()) == {"ran"}
 
 
-def test_one_group_at_a_time_completes_the_day_like_a_single_run(ctx):
+def test_one_process_per_group_completes_the_day_like_a_single_run(ctx):
     # Given a day never processed
-    calls, outcome = 0, {}
+    outcome = {}
 
-    # When each call runs only the next group of layers
-    while set(outcome) != set(pipeline.STEP_ORDER):
-        outcome.update(pipeline.process_day(ctx, START, one_group=True))
-        calls += 1
+    # When each call runs one group of layers, in order
+    for group in range(len(pipeline.STEP_GROUPS)):
+        outcome.update(pipeline.process_day(ctx, START, group=group))
 
-    # Then one call per group completes the day exactly as a single run does
-    assert calls == len(pipeline.STEP_GROUPS)
+    # Then the day is complete exactly as after a single run
+    assert outcome == dict.fromkeys(pipeline.STEP_ORDER, "ran")
     assert _status(ctx, START) == ["ok"] * 6 + ["disabled", "ok"]
     with ctx.engine.connect() as conn:
         assert conn.execute(sa.text("select count(*) from gold_vessel_day")).scalar() == 2
@@ -147,14 +146,31 @@ def test_a_group_that_ran_sends_the_later_layers_back_to_pending(ctx):
     pipeline.process_day(ctx, START)
 
     # When its first group is redone on its own
-    outcome = pipeline.process_day(ctx, START, force=True, one_group=True)
+    outcome = pipeline.process_day(ctx, START, force=True, group=0)
 
-    # Then the next process sees every later layer as still to do
+    # Then the processes of the later groups see their layers as still to do
     assert outcome == {"bronze": "ran", "silver": "ran"}
     assert _status(ctx, START) == ["ok", "ok"] + ["pending"] * 6
-    assert pipeline.process_day(ctx, START, one_group=True) == {
-        "bronze": "skipped", "silver": "skipped", "gold": "ran",
-    }  # fmt: skip
+    assert pipeline.process_day(ctx, START, group=1) == {"gold": "ran"}
+
+
+def test_partial_weather_runs_once_per_group_and_the_later_groups_still_run(
+    ctx, server, monkeypatch
+):
+    # Given a weather source that refuses every request
+    monkeypatch.setattr(weather.time, "sleep", lambda _s: None)
+    server.weather_status = 429
+    weather_group = next(i for i, group in enumerate(pipeline.STEP_GROUPS) if "weather" in group)
+
+    # When the day is processed one group per call
+    outcomes = [
+        pipeline.process_day(ctx, START, group=group) for group in range(len(pipeline.STEP_GROUPS))
+    ]
+
+    # Then the weather is partial but every later layer ran
+    assert outcomes[weather_group] == {"weather": "ran"}
+    assert ctx.manifest.get(START)["weather_status"] == "partial"
+    assert _status(ctx, START)[5:] == ["ok", "disabled", "ok"]
 
 
 def test_backfill_skips_a_complete_day_without_calling_the_day_runner(ctx):
