@@ -66,6 +66,24 @@ def test_join_keeps_one_row_per_observation_sorted():
     ]  # fmt: skip
 
 
+def test_join_by_vessel_slices_matches_a_single_join():
+    # Given observations of several vessels, unsorted, some hours absent from the cache
+    rows = [
+        (7, _ts(2, 30), 55.5, 12.0), (2, _ts(1, 0), 55.5, 12.0), (5, _ts(4, 10), 55.5, 12.0),
+        (2, _ts(3, 0), 55.5, 12.0), (7, _ts(1, 5), 55.5, 12.0), (1, _ts(2, 0), 55.5, 12.0),
+    ]  # fmt: skip
+    keys = weather.observation_keys(_features(rows), STEP)
+    caches = {"era5": _cache({1: 1.0, 2: 2.0, 3: 3.0})}
+    single = weather.join_weather(keys, caches)
+
+    # When the join runs on slices of at most two observations
+    sliced = weather.join_weather(keys, caches, max_rows=2)
+
+    # Then rows, order and schema are the same
+    assert sliced.to_pylist() == single.to_pylist()
+    assert sliced.schema == single.schema
+
+
 def test_cells_are_rounded_to_the_grid():
     keys = weather.observation_keys(_features([(1, _ts(0, 0), 55.6, 12.13)]), STEP)
     assert weather.cells_of(keys) == [(222, 49)]

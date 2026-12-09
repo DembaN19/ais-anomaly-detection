@@ -167,14 +167,17 @@ def _gold(ctx: Context, day: date) -> dict[str, Any]:
     carry = _previous_state(ctx, day, gold_state_key(ctx.root, yesterday), "last-seen state")
     today = read_parquet(ctx.filesystem, silver_key(ctx.root, day), gold.SELECTION_COLUMNS)
     rows = gold.select_vessel_rows(today, settings.vessel_mobile_types)
+    del today  # the filtered rows are a copy: free the Silver day before the features
     features = gold.compute_features(
         rows, carry, settings.gap_threshold_s, settings.jump_speed_knots
     )
     write_parquet(ctx.filesystem, gold_key(ctx.root, day), features)
     write_parquet(ctx.filesystem, gold_vessel_day_key(ctx.root, day), gold.vessel_day(features))
+    rows_gold = features.num_rows
+    del features
     seen = rows if carry is None else pa.concat_tables([carry, rows])
     write_parquet(ctx.filesystem, gold_state_key(ctx.root, day), gold.last_per_vessel(seen))
-    return {"rows_gold": features.num_rows}
+    return {"rows_gold": rows_gold}
 
 
 _EVENT_COLUMNS = [
@@ -534,6 +537,9 @@ def backfill(
         else:
             key = "skipped" if set(outcome.values()) == {"skipped"} else "done"
             result[key].append(day)
+        # The allocator keeps freed pages (about 1 GB after a day): hand them back so that
+        # days do not pile up in one long backfill process.
+        pa.default_memory_pool().release_unused()
         day += timedelta(days=1)
     return result
 

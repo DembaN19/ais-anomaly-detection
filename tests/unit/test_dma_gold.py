@@ -82,6 +82,33 @@ def test_carry_from_previous_day_gives_the_first_message_a_previous_one():
     assert not out[1]["has_previous"]
 
 
+def test_features_computed_by_vessel_slices_match_a_single_pass():
+    # Given several vessels, a carry for some of them and one carried vessel absent today
+    yesterday = _rows([
+        (3, "2025-02-28 23:00:00", 55.0, 12.0, 5.0, 10.0),
+        (5, "2025-02-28 23:30:00", 55.5, 12.5, 5.0, 350.0),
+        (8, "2025-02-28 22:00:00", 56.0, 13.0, 5.0, 10.0),
+    ])  # fmt: skip
+    today = _rows([
+        (9, "2025-03-01 00:10:00", 54.0, 11.0, 8.0, 20.0),
+        (3, "2025-03-01 00:20:00", 55.1, 12.0, 5.0, 15.0),
+        (1, "2025-03-01 00:00:00", 55.0, 12.0, 5.0, 10.0),
+        (5, "2025-03-01 01:00:00", 55.6, 12.6, 6.0, 5.0),
+        (3, "2025-03-01 00:05:00", 55.05, 12.0, 5.0, 12.0),
+        (9, "2025-03-01 02:00:00", 54.5, 11.5, 8.0, 25.0),
+        (1, "2025-03-01 00:30:00", 55.2, 12.1, 5.0, 30.0),
+    ])  # fmt: skip
+    carry = gold.last_per_vessel(yesterday)
+    single = gold.compute_features(today, carry, 3600, 50.0)
+
+    # When the day is computed in slices of at most two rows
+    sliced = gold.compute_features(today, carry, 3600, 50.0, max_rows=2)
+
+    # Then the result is the same, row for row
+    assert sliced.to_pylist() == single.to_pylist()
+    assert sliced.schema == single.schema
+
+
 def test_last_per_vessel_keeps_latest_message_of_each_mmsi():
     rows = _rows([
         (1, "2025-03-01 00:00:00", 55.0, 12.0, 0.0, 0.0),
