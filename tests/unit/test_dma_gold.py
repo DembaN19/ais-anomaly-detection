@@ -1,9 +1,12 @@
 from datetime import UTC, datetime
 
 import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
+from pyarrow import fs
 
 from services.dma_pipeline.src.ais_dma import gold, silver
+from services.dma_pipeline.src.ais_dma.io import write_parquet_parts
 
 
 def _rows(spec):
@@ -107,6 +110,39 @@ def test_features_computed_by_vessel_slices_match_a_single_pass():
     # Then the result is the same, row for row
     assert sliced.to_pylist() == single.to_pylist()
     assert sliced.schema == single.schema
+
+
+def test_day_written_slice_by_slice_matches_a_single_pass(tmp_path):
+    # Given a day of five vessels and the carry of the day before
+    yesterday = _rows([(1, "2025-02-28 23:50:00", 54.9, 12.0, 4.0, 0.0)])
+    today = _rows([
+        (1, "2025-03-01 00:00:00", 55.0, 12.0, 5.0, 10.0),
+        (5, "2025-03-01 01:00:00", 55.6, 12.6, 6.0, 5.0),
+        (3, "2025-03-01 00:05:00", 55.05, 12.0, 5.0, 12.0),
+        (9, "2025-03-01 02:00:00", 54.5, 11.5, 8.0, 25.0),
+        (1, "2025-03-01 00:30:00", 55.2, 12.1, 5.0, 30.0),
+    ])  # fmt: skip
+    carry = gold.last_per_vessel(yesterday)
+    single = gold.compute_features(today, carry, 3600, 50.0)
+
+    # When the features are written slice by slice, aggregated per slice
+    slices = list(gold.feature_slices(today, carry, 3600, 50.0, max_rows=2))
+    path = (tmp_path / "gold.parquet").as_posix()
+    write_parquet_parts(fs.LocalFileSystem(), path, gold.FEATURE_SCHEMA, iter(slices))
+    per_slice = pa.concat_tables([gold.vessel_day(part) for part in slices])
+
+    # Then the file and the aggregates are those of a single pass
+    assert len(slices) > 1
+    assert pq.read_table(path).to_pylist() == single.to_pylist()
+    assert per_slice.to_pylist() == gold.vessel_day(single).to_pylist()
+
+
+def test_a_day_without_rows_still_writes_an_empty_gold_file(tmp_path):
+    empty = _rows([])
+    path = (tmp_path / "gold.parquet").as_posix()
+    slices = gold.feature_slices(empty, None, 3600, 50.0)
+    write_parquet_parts(fs.LocalFileSystem(), path, gold.FEATURE_SCHEMA, slices)
+    assert pq.read_table(path).num_rows == 0
 
 
 def test_last_per_vessel_keeps_latest_message_of_each_mmsi():

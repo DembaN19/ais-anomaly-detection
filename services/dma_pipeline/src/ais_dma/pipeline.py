@@ -12,7 +12,7 @@ import logging
 import shutil
 import tempfile
 import zipfile
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -26,7 +26,12 @@ from pyarrow import fs
 
 from services.dma_pipeline.src.ais_dma import events, gold, serving, silver, source, weather
 from services.dma_pipeline.src.ais_dma.config import DmaSettings
-from services.dma_pipeline.src.ais_dma.io import exists, read_parquet, write_parquet
+from services.dma_pipeline.src.ais_dma.io import (
+    exists,
+    read_parquet,
+    write_parquet,
+    write_parquet_parts,
+)
 from services.dma_pipeline.src.ais_dma.layout import (
     bronze_key,
     events_key,
@@ -168,13 +173,23 @@ def _gold(ctx: Context, day: date) -> dict[str, Any]:
     today = read_parquet(ctx.filesystem, silver_key(ctx.root, day), gold.SELECTION_COLUMNS)
     rows = gold.select_vessel_rows(today, settings.vessel_mobile_types)
     del today  # the filtered rows are a copy: free the Silver day before the features
-    features = gold.compute_features(
-        rows, carry, settings.gap_threshold_s, settings.jump_speed_knots
+    per_vessel: list[pa.Table] = []
+    rows_gold = 0
+
+    def written(slices: Iterator[pa.Table]) -> Iterator[pa.Table]:
+        # A vessel lies in one slice only: the per-slice aggregates put together are the day's
+        nonlocal rows_gold
+        for features in slices:
+            rows_gold += features.num_rows
+            per_vessel.append(gold.vessel_day(features))
+            yield features
+
+    slices = gold.feature_slices(rows, carry, settings.gap_threshold_s, settings.jump_speed_knots)
+    write_parquet_parts(
+        ctx.filesystem, gold_key(ctx.root, day), gold.FEATURE_SCHEMA, written(slices)
     )
-    write_parquet(ctx.filesystem, gold_key(ctx.root, day), features)
-    write_parquet(ctx.filesystem, gold_vessel_day_key(ctx.root, day), gold.vessel_day(features))
-    rows_gold = features.num_rows
-    del features
+    vessel_day = pa.concat_tables(per_vessel)
+    write_parquet(ctx.filesystem, gold_vessel_day_key(ctx.root, day), vessel_day)
     seen = rows if carry is None else pa.concat_tables([carry, rows])
     write_parquet(ctx.filesystem, gold_state_key(ctx.root, day), gold.last_per_vessel(seen))
     return {"rows_gold": rows_gold}

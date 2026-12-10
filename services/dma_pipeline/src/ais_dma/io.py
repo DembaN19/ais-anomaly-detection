@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import shutil
+from collections.abc import Iterable
 from pathlib import Path
 
 import pyarrow as pa
@@ -60,13 +61,34 @@ def write_parquet(filesystem: fs.FileSystem, path: str, table: pa.Table) -> int:
     Returns:
         The size of the written file in bytes.
     """
+    return write_parquet_parts(filesystem, path, table.schema, [table])
+
+
+def write_parquet_parts(
+    filesystem: fs.FileSystem, path: str, schema: pa.Schema, parts: Iterable[pa.Table]
+) -> int:
+    """Write tables one after the other into one Parquet file, as ``write_parquet`` does.
+
+    Each part is written as soon as it comes, so only one is in memory at a time.
+
+    Args:
+        filesystem: Target filesystem.
+        path: Final path of the file.
+        schema: Schema of every part (and of the file when there is none).
+        parts: Rows to write, in file order.
+
+    Returns:
+        The size of the written file in bytes.
+    """
     if _is_local(filesystem):
         filesystem.create_dir(path.rsplit("/", 1)[0], recursive=True)
     target = f"{path}.tmp" if _is_local(filesystem) else path
-    with filesystem.open_output_stream(target) as sink:
-        pq.write_table(
-            table, sink, compression="zstd", compression_level=6, row_group_size=1_000_000
-        )
+    with (
+        filesystem.open_output_stream(target) as sink,
+        pq.ParquetWriter(sink, schema, compression="zstd", compression_level=6) as writer,
+    ):
+        for part in parts:
+            writer.write_table(part, row_group_size=1_000_000)
     if _is_local(filesystem):
         filesystem.move(target, path)
     return filesystem.get_file_info(path).size
