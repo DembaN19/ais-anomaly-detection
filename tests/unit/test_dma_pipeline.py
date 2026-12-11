@@ -3,10 +3,11 @@ from dataclasses import replace
 from datetime import date, timedelta
 
 import httpx
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 import pytest
 import sqlalchemy as sa
-from dma_fakes import START, make_csv, make_zip
+from dma_fakes import DAY_LIMIT, START, make_csv, make_zip
 
 from services.dma_pipeline.src.ais_dma import pipeline, serving, source, weather
 from services.dma_pipeline.src.ais_dma.config import DmaSettings
@@ -289,6 +290,24 @@ def test_settings_from_env(monkeypatch):
     assert settings.gap_threshold_s == 1800 and settings.backend == "minio"
 
 
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [(None, (2.5, 53.0, 17.5, 59.5)), ("", None), ("1,2,3,4", (1.0, 2.0, 3.0, 4.0))],
+)
+def test_weather_bbox_from_env(monkeypatch, value, expected):
+    if value is None:
+        monkeypatch.delenv("DMA_WEATHER_BBOX", raising=False)
+    else:
+        monkeypatch.setenv("DMA_WEATHER_BBOX", value)
+    assert DmaSettings.from_env().weather_bbox == expected
+
+
+def test_weather_bbox_needs_four_numbers(monkeypatch):
+    monkeypatch.setenv("DMA_WEATHER_BBOX", "1,2,3")
+    with pytest.raises(ValueError, match="4 numbers"):
+        DmaSettings.from_env()
+
+
 def test_silver_partition_is_written_where_the_layout_says(ctx):
     pipeline.process_day(ctx, START)
     assert ctx.filesystem.get_file_info(silver_key(ctx.root, START)).size > 0
@@ -359,6 +378,45 @@ def test_refused_weather_gives_a_partial_day_that_daily_re_enriches(ctx, server,
     assert ctx.manifest.get(START)["weather_status"] == "ok"
     joined = read_parquet(ctx.filesystem, gold_weather_key(ctx.root, START))
     assert not any(joined["marine_missing"].to_pylist())
+
+
+def test_a_spent_weather_quota_fails_the_day_instead_of_a_final_partial(ctx, server):
+    # Given an Open-Meteo whose daily quota is spent
+    server.weather_status, server.weather_reason = 429, DAY_LIMIT
+    # When the day is processed
+    with pytest.raises(weather.WeatherQuotaError):
+        pipeline.process_day(ctx, START)
+    # Then the weather is failed, so the backfill stops and retries it later
+    assert ctx.manifest.get(START)["weather_status"] == "failed"
+    assert "Daily API request limit" in ctx.manifest.get(START)["last_error"]
+
+
+def test_weather_is_asked_and_counted_only_inside_the_bbox(ctx, server):
+    # Given a bbox that covers the vessel at 55 N but not the one at 56 N
+    ctx.settings = replace(ctx.settings, weather_bbox=(3.0, 53.5, 17.0, 55.5))
+    # When the day is processed
+    pipeline.process_day(ctx, START)
+    # Then only the cells of the zone are asked, and the day is complete
+    latitudes = ",".join(url.params["latitude"] for url in server.weather_requests)
+    asked = {float(lat) for lat in latitudes.split(",")}
+    assert asked and max(asked) <= 55.5
+    assert ctx.manifest.get(START)["weather_status"] == "ok"
+    joined = read_parquet(ctx.filesystem, gold_weather_key(ctx.root, START))
+    outside = joined.filter(pc.greater(joined["latitude"], 55.5))
+    assert outside.num_rows and all(outside["era5_missing"].to_pylist())
+
+
+def test_cache_only_weather_joins_the_cache_without_asking(ctx, server):
+    # Given a month whose weather is cached
+    pipeline.process_day(ctx, START)
+    asked = len(server.weather_requests)
+    # When a day is replayed in cache-only mode while the service refuses everything
+    server.weather_status, server.weather_reason = 429, DAY_LIMIT
+    ctx.settings = replace(ctx.settings, weather_cache_only=True)
+    pipeline.process_day(ctx, START, force=True)
+    # Then nothing is asked and the day gets the cached values
+    assert len(server.weather_requests) == asked
+    assert ctx.manifest.get(START)["weather_status"] == "ok"
 
 
 def test_weather_can_be_disabled(ctx, server):

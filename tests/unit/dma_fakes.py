@@ -6,11 +6,16 @@ from datetime import UTC, date, datetime
 
 import httpx
 
+MINUTE_LIMIT = '{"error":true,"reason":"Minutely API request limit exceeded."}'
+DAY_LIMIT = '{"error":true,"reason":"Daily API request limit exceeded. Please try again tomorrow."}'
 
-def weather_response(request: httpx.Request, status: int = 200) -> httpx.Response:
+
+def weather_response(
+    request: httpx.Request, status: int = 200, reason: str = MINUTE_LIMIT
+) -> httpx.Response:
     """Fake Open-Meteo: one hourly series per asked location, every value 5.0."""
     if status != 200:
-        return httpx.Response(status, text="Daily API request limit exceeded")
+        return httpx.Response(status, text=reason)
     params = request.url.params
     first = date.fromisoformat(params["start_date"])
     last = date.fromisoformat(params["end_date"])
@@ -96,11 +101,12 @@ class Server:
         self.payload_override: dict[date, httpx.Response] = {}
         self.weather_requests: list[httpx.URL] = []
         self.weather_status = 200
+        self.weather_reason = MINUTE_LIMIT
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         if "open-meteo" in request.url.host:
             self.weather_requests.append(request.url)
-            return weather_response(request, self.weather_status)
+            return weather_response(request, self.weather_status, self.weather_reason)
         self.requests.append(request.url.path)
         day = date.fromisoformat(request.url.path.rsplit("aisdk-", 1)[1][:10])
         if day in self.payload_override:

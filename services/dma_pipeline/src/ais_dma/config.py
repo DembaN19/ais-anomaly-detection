@@ -30,6 +30,24 @@ def _names(value: str | None, default: tuple[str, ...]) -> tuple[str, ...]:
     return tuple(name.strip() for name in value.split(",") if name.strip())
 
 
+def _bbox(
+    value: str | None, default: tuple[float, float, float, float] | None
+) -> tuple[float, float, float, float] | None:
+    """Parse "lon_min,lat_min,lon_max,lat_max"; unset gives the default, "" no bbox.
+
+    Raises:
+        ValueError: If the value has not four numbers.
+    """
+    if value is None:
+        return default
+    if not value.strip():
+        return None
+    numbers = tuple(float(part) for part in value.split(","))
+    if len(numbers) != 4:
+        raise ValueError(f"DMA_WEATHER_BBOX needs 4 numbers, got {value!r}")
+    return numbers  # type: ignore[return-value]
+
+
 @dataclass(frozen=True)
 class DmaSettings:
     """Configuration of one pipeline run.
@@ -62,7 +80,15 @@ class DmaSettings:
         sts_port_min_moored: Distinct moored vessels that make a cell a port area.
         tmp_dir: Directory for the temporary download, None for the system default.
         weather_sources: Open-Meteo sources joined to Gold ("era5", "marine"); empty disables.
-        weather_grid_deg: Grid step of the weather cells, in degrees.
+        weather_grid_deg: Grid step of the weather cells, in degrees (ERA5 native 0.25).
+        weather_bbox: (lon_min, lat_min, lon_max, lat_max): the weather is asked only for the
+            cells inside it, and the observations outside keep ``<source>_missing`` without
+            making the day partial (the free Open-Meteo quota counts every location asked).
+            Default: the bbox of the ``danish_waters`` model zone plus 0.5 degree, so that a
+            vessel-hour kept by the zone filter (on its mean position) has the weather of all its
+            observations. None asks every cell with observations (DMA_WEATHER_BBOX="").
+        weather_cache_only: Join only the cached weather, never ask Open-Meteo: replays the
+            weather of days already enriched without spending quota (DMA_WEATHER_CACHE_ONLY).
         weather_lag_days: Publication delay: all-null hours more recent than this are refetched.
         weather_refresh_days: How far back the daily run re-enriches days with partial weather.
         referential_sources: Sanctions / vessel lists snapshotted (see ``referentials``).
@@ -96,6 +122,8 @@ class DmaSettings:
     tmp_dir: str | None = None
     weather_sources: tuple[str, ...] = ("era5", "marine")
     weather_grid_deg: float = 0.25
+    weather_bbox: tuple[float, float, float, float] | None = (2.5, 53.0, 17.5, 59.5)
+    weather_cache_only: bool = False
     weather_lag_days: int = 10
     weather_refresh_days: int = 14
     referential_sources: tuple[str, ...] = ("uk_fcdo", "us_ofac_sdn", "opensanctions_maritime")
@@ -147,6 +175,8 @@ class DmaSettings:
                 if name.strip()
             ),
             weather_grid_deg=float(env("DMA_WEATHER_GRID_DEG", defaults.weather_grid_deg)),
+            weather_bbox=_bbox(env("DMA_WEATHER_BBOX"), defaults.weather_bbox),
+            weather_cache_only=env("DMA_WEATHER_CACHE_ONLY", "false").lower() == "true",
             weather_lag_days=int(env("DMA_WEATHER_LAG_DAYS", defaults.weather_lag_days)),
             referential_sources=_names(
                 env("DMA_REFERENTIAL_SOURCES"), defaults.referential_sources

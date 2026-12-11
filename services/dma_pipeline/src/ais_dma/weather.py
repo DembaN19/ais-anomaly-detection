@@ -38,6 +38,13 @@ class WeatherSourceError(RuntimeError):
     """The weather service refused or failed a request (quota, outage)."""
 
 
+class WeatherQuotaError(WeatherSourceError):
+    """The daily or hourly request quota is spent: nothing more until it is reset."""
+
+
+_QUOTA_REASONS = ("Daily API request limit exceeded", "Hourly API request limit exceeded")
+
+
 @dataclass(frozen=True)
 class WeatherSource:
     """One Open-Meteo endpoint and the variables taken from it.
@@ -125,6 +132,25 @@ def observation_keys(features: pa.Table, grid_deg: float) -> pa.Table:
     )
 
 
+def in_bbox(table: pa.Table, bbox: tuple[float, float, float, float]) -> pa.Array:
+    """Mask of the rows whose ``latitude`` / ``longitude`` fall in ``bbox``.
+
+    Args:
+        table: Rows with ``latitude`` and ``longitude``.
+        bbox: (lon_min, lat_min, lon_max, lat_max).
+
+    Returns:
+        A boolean array (null positions are outside).
+    """
+    lon_min, lat_min, lon_max, lat_max = bbox
+    lat, lon = table["latitude"], table["longitude"]
+    inside = pc.and_(
+        pc.and_(pc.greater_equal(lat, lat_min), pc.less_equal(lat, lat_max)),
+        pc.and_(pc.greater_equal(lon, lon_min), pc.less_equal(lon, lon_max)),
+    )
+    return pc.fill_null(inside, False)
+
+
 def cells_of(keys: pa.Table) -> list[tuple[int, int]]:
     """Distinct (cell_i, cell_j) of the observation keys, sorted."""
     distinct = keys.group_by(["cell_i", "cell_j"]).aggregate([])
@@ -147,6 +173,8 @@ def _get_with_retry(client: httpx.Client, url: str, params: dict[str, Any]) -> A
     """GET a JSON document, retrying rate limits and server errors a few times.
 
     Raises:
+        WeatherQuotaError: At once when the daily or hourly quota is spent (waiting seconds
+            would not help, and every retry is counted).
         WeatherSourceError: After the last attempt, or at once on another client error.
     """
     delay = 5.0
@@ -154,6 +182,8 @@ def _get_with_retry(client: httpx.Client, url: str, params: dict[str, Any]) -> A
         response = client.get(url, params=params)
         if response.status_code == 200:
             return response.json()
+        if response.status_code == 429 and any(r in response.text for r in _QUOTA_REASONS):
+            raise WeatherQuotaError(f"{url}: HTTP 429 {response.text[:200]}")
         if response.status_code != 429 and response.status_code < 500:
             raise WeatherSourceError(f"{url}: HTTP {response.status_code} {response.text[:200]}")
         if attempt < 3:
