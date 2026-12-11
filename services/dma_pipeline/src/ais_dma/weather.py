@@ -17,9 +17,10 @@ from __future__ import annotations
 import logging
 import time
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 import pyarrow as pa
@@ -92,6 +93,24 @@ MARINE = WeatherSource(
     provenance="Open-Meteo marine API (best-match wave and current models), hourly",
 )
 SOURCES = {source.name: source for source in (ERA5, MARINE)}
+
+
+def served_by(source: WeatherSource, api_url: str | None) -> WeatherSource:
+    """The source asked to another Open-Meteo server, such as a self-hosted one.
+
+    The path (``/v1/archive``, ``/v1/marine``) and the parameters stay: a server synchronised
+    from the Open-Meteo open-data bucket answers the same values as the public API.
+
+    Args:
+        source: Public source.
+        api_url: Base URL of the server (``http://open-meteo:8080``); empty keeps the public API.
+
+    Returns:
+        The source with its URL on that server.
+    """
+    if not api_url:
+        return source
+    return replace(source, url=api_url.rstrip("/") + urlsplit(source.url).path)
 
 
 def cache_schema(source: WeatherSource) -> pa.Schema:
