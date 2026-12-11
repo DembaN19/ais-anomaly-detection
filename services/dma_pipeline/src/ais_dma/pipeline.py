@@ -24,7 +24,15 @@ import pyarrow.compute as pc
 import sqlalchemy as sa
 from pyarrow import fs
 
-from services.dma_pipeline.src.ais_dma import events, gold, serving, silver, source, weather
+from services.dma_pipeline.src.ais_dma import (
+    events,
+    gold,
+    serving,
+    silver,
+    source,
+    sts,
+    weather,
+)
 from services.dma_pipeline.src.ais_dma.config import DmaSettings
 from services.dma_pipeline.src.ais_dma.io import (
     exists,
@@ -199,31 +207,55 @@ def _gold(ctx: Context, day: date) -> dict[str, Any]:
 _EVENT_COLUMNS = [
     "ts_utc", "mmsi", "latitude", "longitude", "sog", "prev_ts_utc", "prev_latitude",
     "prev_longitude", "dt_prev_s", "distance_prev_m", "calculated_speed_kn", "is_ais_gap",
-    "nav_status",
+    "nav_status", "heading", "ship_type", "length", "draught", "quality_flags",
+    "is_position_jump",
 ]  # fmt: skip
 _IDENTITY_COLUMNS = [
     "mmsi", "ts_utc", "name", "callsign", "imo", "ship_type", "mobile_type", "quality_flags",
 ]  # fmt: skip
 
 
-def _events(ctx: Context, day: date) -> dict[str, Any]:
-    settings = ctx.settings
-    features = read_parquet(ctx.filesystem, gold_key(ctx.root, day), _EVENT_COLUMNS)
-    dark = events.dark_events(features, settings.gap_threshold_s)
-    sts = events.sts_candidates(
-        features,
+def sts_params(settings: DmaSettings) -> sts.StsParams:
+    """Thresholds of the STS detector, from the settings.
+
+    Args:
+        settings: Pipeline settings.
+
+    Returns:
+        The detector parameters.
+    """
+    return sts.StsParams(
         bin_s=settings.sts_bin_s,
         max_distance_m=settings.sts_max_distance_m,
         max_sog_kn=settings.sts_max_sog_kn,
         min_duration_s=settings.sts_min_duration_s,
+        max_sync_s=settings.sts_max_sync_s,
+        max_heading_diff_deg=settings.sts_max_heading_diff_deg,
+        min_aligned_share=settings.sts_min_aligned_share,
+        max_distance_std_m=settings.sts_max_distance_std_m,
+        max_bearing_std_deg=settings.sts_max_bearing_std_deg,
+        max_jump_share=settings.sts_max_jump_share,
+        service_ship_types=settings.sts_service_ship_types,
+        max_moored_share=settings.sts_max_stationary_share,
+        bunker_max_length_m=settings.sts_bunker_max_length_m,
+        bunker_max_duration_s=settings.sts_bunker_max_duration_s,
+        draught_change_m=settings.sts_draught_change_m,
+        dark_window_s=settings.sts_dark_window_s,
     )
-    sts = events.classify_sts(
-        sts,
+
+
+def _events(ctx: Context, day: date) -> dict[str, Any]:
+    settings = ctx.settings
+    features = read_parquet(ctx.filesystem, gold_key(ctx.root, day), _EVENT_COLUMNS)
+    dark = events.dark_events(features, settings.gap_threshold_s)
+    params = sts_params(settings)
+    ports = events.port_cells(features, settings.sts_port_cell_deg, settings.sts_port_min_moored)
+    candidates = sts.assess(
+        sts.detect(features, params),
         features,
-        bin_s=settings.sts_bin_s,
-        max_stationary_share=settings.sts_max_stationary_share,
-        ports=events.port_cells(features, settings.sts_port_cell_deg, settings.sts_port_min_moored),
-        cell_deg=settings.sts_port_cell_deg,
+        ports=ports,
+        port_cell_deg=settings.sts_port_cell_deg,
+        params=params,
     )
     del features  # done with Gold: free it before the Silver day is read for the identity
     previous = _previous_state(
@@ -232,11 +264,11 @@ def _events(ctx: Context, day: date) -> dict[str, Any]:
     silver_rows = read_parquet(ctx.filesystem, silver_key(ctx.root, day), _IDENTITY_COLUMNS)
     identity = events.identity_day(silver_rows, settings.vessel_mobile_types)
     changes = events.identity_events(identity, previous, day)
-    for kind, table in (("dark", dark), ("sts", sts), ("identity", changes)):
+    for kind, table in (("dark", dark), ("sts", candidates), ("identity", changes)):
         write_parquet(ctx.filesystem, events_key(ctx.root, kind, day), table)
     state = events.next_identity_state(previous, identity, day)
     write_parquet(ctx.filesystem, identity_state_key(ctx.root, day), state)
-    return {"rows_events": dark.num_rows + sts.num_rows + changes.num_rows}
+    return {"rows_events": dark.num_rows + candidates.num_rows + changes.num_rows}
 
 
 def _refresh_cache(

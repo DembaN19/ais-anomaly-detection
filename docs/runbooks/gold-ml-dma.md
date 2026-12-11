@@ -214,10 +214,20 @@ prédiction de référence ne se reproduit pas (artefact corrompu, bibliothèque
 | `DMA_GAP_THRESHOLD_SECONDS` | 3600 | Silence à partir duquel un message est marqué coupure AIS |
 | `DMA_JUMP_SPEED_KNOTS` | 50 | Vitesse calculée à partir de laquelle un saut de position est marqué |
 | `DMA_STS_BIN_SECONDS` | 600 | Résolution temporelle du détecteur de candidats STS |
-| `DMA_STS_MAX_DISTANCE_M` | 500 | Distance maximale entre deux navires « proches » |
-| `DMA_STS_MAX_SOG_KNOTS` | 3 | Vitesse maximale des deux navires « lents » |
-| `DMA_STS_MIN_DURATION_SECONDS` | 3600 | Durée minimale de proximité pour un candidat |
-| `DMA_STS_MAX_STATIONARY_SHARE` | 0.5 | Part de la durée déclarée à quai / au mouillage au-delà de laquelle un candidat est exclu |
+| `DMA_STS_MAX_DISTANCE_M` | 300 | Distance maximale entre les deux navires |
+| `DMA_STS_MAX_SOG_KNOTS` | 2 | Vitesse maximale de chacun des deux navires |
+| `DMA_STS_MIN_DURATION_SECONDS` | 14400 | Durée minimale d'un candidat (4 h) |
+| `DMA_STS_MAX_SYNC_SECONDS` | 300 | Écart maximal entre les deux positions réelles d'une tranche |
+| `DMA_STS_MAX_HEADING_DIFF_DEG` | 20 | Écart maximal à des caps parallèles ou antiparallèles |
+| `DMA_STS_MIN_ALIGNED_SHARE` | 0.8 | Part des tranches à caps connus qui doivent être alignés |
+| `DMA_STS_MAX_DISTANCE_STD_M` | 50 | Écart-type maximal de la distance sur l'événement |
+| `DMA_STS_MAX_BEARING_STD_DEG` | 20 | Écart-type circulaire maximal du relèvement relatif |
+| `DMA_STS_MAX_JUMP_SHARE` | 0.05 | Part de sauts de position au-delà de laquelle un MMSI est tenu pour partagé |
+| `DMA_STS_SERVICE_SHIP_TYPES` | Tug, Towing, Pilot, SAR, Fishing… | Types AIS déclarés jamais candidats (liste séparée par des virgules) |
+| `DMA_STS_MAX_STATIONARY_SHARE` | 0.5 | Part de la durée déclarée « Moored » au-delà de laquelle un candidat est marqué exclu |
+| `DMA_STS_BUNKER_MAX_LENGTH_M` / `DMA_STS_BUNKER_MAX_DURATION_SECONDS` | 100 / 43200 | Avitaillement : petit navire (≈ 5 000 GT) contre un navire deux fois plus long, 12 h au plus |
+| `DMA_STS_DRAUGHT_CHANGE_M` | 0.3 | Changement de tirant d'eau compté comme preuve |
+| `DMA_STS_DARK_WINDOW_SECONDS` | 21600 | Fenêtre autour du candidat où une coupure AIS compte comme preuve |
 | `DMA_STS_PORT_CELL_DEG` / `DMA_STS_PORT_MIN_MOORED` | 0.01 / 3 | Zones portuaires déduites des navires amarrés |
 | `DMA_SOURCE_TZ` | UTC | Fuseau des horodatages du CSV |
 | `DMA_TMP_DIR` | système | Dossier du téléchargement temporaire (prévoir la taille d'un ZIP) |
@@ -245,8 +255,28 @@ porte son détecteur, sa version, ses paramètres et sa source.
 - **`dark_events`** : un navire silencieux au moins `DMA_GAP_THRESHOLD_SECONDS` entre deux de ses
   messages. Rattaché au jour du message qui met fin à la coupure. Grâce à l'état du dernier message
   de chaque navire, une coupure de plusieurs jours est détectée à la réapparition.
-- **`sts_candidates`** : deux navires lents et proches de façon prolongée. Un candidat n'est pas un
-  transfert de cargaison.
+- **`sts_candidates`** (module `sts`, détecteur version 3) : deux navires amarrés l'un à l'autre
+  bougent ensemble ; deux voisins au mouillage non, chacun pivote autour de son ancre. La détection
+  (`detect`) puis l'évaluation (`assess`) sont séparées :
+  1. qualité AIS : positions marquées en Silver, sauts de position et MMSI dont plus de
+     `DMA_STS_MAX_JUMP_SHARE` des positions sautent (MMSI partagé) écartés ; seules des positions
+     réelles comptent : une tranche n'est retenue que si les deux navires y ont émis à moins de
+     `DMA_STS_MAX_SYNC_SECONDS` l'un de l'autre, jamais de position interpolée ;
+  2. signature cinématique : distance, vitesse et durée (table ci-dessus), caps parallèles ou
+     antiparallèles, distance stable (écart-type) et relèvement de l'autre navire vu de l'étrave
+     stable (écart-type circulaire) ; sans cap connu, seule la stabilité de la distance décide ;
+  3. contexte : types de service jamais candidats ; `category` = `bunkering` pour l'avitaillement,
+     `sts` sinon ; une zone portuaire ou un amarrage déclaré baisse le score et marque `excluded`,
+     sans supprimer le candidat (un mouillage déclaré ne compte pas : les vrais STS s'y font) ;
+  4. preuves : changement de tirant d'eau entre avant l'événement et la fin de la journée
+     (`draught_change_a_m`, `draught_change_b_m`, sens opposés = la preuve la plus forte),
+     coupure AIS d'un des deux dans `DMA_STS_DARK_WINDOW_SECONDS` autour (`dark_nearby`) ;
+  5. `score` dans [0, 1] : 0,4 pour la signature, + 0,15 caps vérifiés, + jusqu'à 0,15 pour une
+     durée de 12 h, + 0,2 tirants d'eau opposés (0,1 pour un seul), + 0,1 coupure AIS ;
+     − 0,2 zone portuaire, − 0,2 amarrage déclaré. Il ne juge que l'événement : le risque des
+     navires (pavillon, sanctions, historique) est évalué à part (`risk`).
+
+  Un candidat n'est pas un transfert de cargaison.
 - **`identity_events`** : `changed` (une valeur diffère de la dernière connue pour le même MMSI),
   `multiple_values_same_day`, `imo_shared_by_several_mmsi`. Comparaison insensible à la casse.
 
@@ -259,13 +289,16 @@ porte son détecteur, sa version, ses paramètres et sa source.
   l'archive et marqués (`quality_flags`, bit 2).
 - Une coupure peut refléter la couverture des récepteurs, pas le comportement du navire ; une
   coupure de plusieurs mois (navire sorti de la zone) est aussi un événement : filtrer sur `duration_s`.
-- Candidats STS : ils sont **tous conservés**, mais marqués `excluded` avec une raison quand plus
-  de `DMA_STS_MAX_STATIONARY_SHARE` de leur durée l'un des deux navires se déclare « Moored » ou
-  « At anchor » (`declared_moored_or_at_anchor`), ou quand leur position est dans une zone
-  portuaire (`port_area`). Faute de liste de ports danois accessible, une zone portuaire est une
-  cellule (`DMA_STS_PORT_CELL_DEG`, ~1 km) où au moins `DMA_STS_PORT_MIN_MOORED` navires distincts
-  se déclarent amarrés dans la journée. Sur le 2025-03-01 : 16 352 candidats, 3 747 non exclus.
-  Un statut déclaré peut être faux : un candidat exclu reste consultable. Une proximité qui
-  traverse minuit est coupée en deux candidats.
+- Candidats STS : ceux qui passent la signature cinématique sont **tous conservés**, y compris
+  les `excluded` (`declared_moored`, `port_area`), consultables par un analyste. Faute de liste de
+  ports danois accessible, une zone portuaire est une cellule (`DMA_STS_PORT_CELL_DEG`, ~1 km) où
+  au moins `DMA_STS_PORT_MIN_MOORED` navires distincts se déclarent amarrés dans la journée.
+  Le 2025-01-01 : 524 candidats (73 non exclus) contre 14 341 avec la règle précédente ; le
+  2025-05-08 : 570 (36 non exclus) contre 33 530. Pas encore couverts : registre (GT, DWT) au lieu
+  du type et de la longueur déclarés, polygones de ports et de mouillages (World Port Index),
+  seuils par zone, positions sur terre ou en cercles (spoofing), imagerie satellite, classifieur
+  entraîné sur des événements tranchés par des analystes, mesure précision / rappel. Un événement
+  qui traverse minuit est coupé en deux candidats ; le tirant d'eau « après » est celui de la fin
+  de la journée.
 - Un changement d'identité peut être une erreur de saisie ou un renommage légitime.
 - Un jour est traité en mémoire (Arrow, jamais pandas) : à valider par le benchmark d'un jour.
