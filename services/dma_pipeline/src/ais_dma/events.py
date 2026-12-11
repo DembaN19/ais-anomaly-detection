@@ -18,7 +18,12 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from services.dma_pipeline.src.ais_dma import silver
-from services.dma_pipeline.src.ais_dma.gold import haversine_m
+from services.dma_pipeline.src.ais_dma.gold import (
+    EARTH_RADIUS_M,
+    haversine_m,
+    mmsi_ranges,
+    rows_in_mmsi_range,
+)
 
 DETECTOR_VERSION = "2"
 STATIONARY_STATUSES = ("Moored", "At anchor")
@@ -167,6 +172,24 @@ def _last_of_group(table: pa.Table, keys: list[str]) -> pa.Table:
     return table.filter(pa.concat_arrays([differs, pa.array([True])]))
 
 
+def _grid_steps(lat_max: float, max_distance_m: float) -> tuple[float, float]:
+    """Cell sides, in degrees, such that two positions within the distance are in adjacent cells.
+
+    A degree of latitude has the same length everywhere, so only the longitude side depends on
+    the northernmost position. Sizing both sides on it let one aberrant position near the pole
+    blow up every cell, and the per-cell self-join with it (2025-05-08: past the worker memory).
+
+    Args:
+        lat_max: Largest absolute latitude among the positions, in degrees (below 90).
+        max_distance_m: Largest distance counted as close.
+
+    Returns:
+        The latitude side and the longitude side of a cell.
+    """
+    lat_step = math.degrees(max_distance_m / EARTH_RADIUS_M)
+    return lat_step, lat_step / math.cos(math.radians(lat_max))
+
+
 def sts_candidates(
     features: pa.Table,
     *,
@@ -206,7 +229,8 @@ def sts_candidates(
         pc.fill_null(pc.less_equal(features["sog"], max_sog_kn), False),
         pc.and_(pc.is_valid(features["latitude"]), pc.is_valid(features["longitude"])),
     )
-    slow = features.filter(usable)
+    # Only the columns the detector reads: the filter copies them, on half of the day's rows
+    slow = features.select(["mmsi", "ts_utc", "latitude", "longitude", "sog"]).filter(usable)
     if slow.num_rows < 2:
         return STS_SCHEMA.empty_table()
 
@@ -224,9 +248,10 @@ def sts_candidates(
     table = _last_of_group(table, ["mmsi", "bin"])
 
     lat_max = min(80.0, pc.max(pc.abs(table["lat"])).as_py())
-    cell = max_distance_m / (111_320.0 * math.cos(math.radians(lat_max)))
-    table = table.append_column("cx", pc.cast(pc.floor(pc.divide(table["lon"], cell)), pa.int64()))
-    table = table.append_column("cy", pc.cast(pc.floor(pc.divide(table["lat"], cell)), pa.int64()))
+    lat_step, lon_step = _grid_steps(lat_max, max_distance_m)
+    cx = pc.cast(pc.floor(pc.divide(table["lon"], lon_step)), pa.int64())
+    cy = pc.cast(pc.floor(pc.divide(table["lat"], lat_step)), pa.int64())
+    table = table.append_column("cx", cx).append_column("cy", cy)
 
     pieces = []
     for dx, dy in ((0, 0), (1, -1), (1, 0), (1, 1), (0, 1)):  # half neighbourhood: each pair once
@@ -260,8 +285,10 @@ def sts_candidates(
             "b": pc.max_element_wise(pairs["mmsi"], pairs["b_mmsi"]),
             "bin": pairs["bin"],
             "distance": pairs["distance"],
-            "lat": pairs["lat"],
-            "lon": pairs["lon"],
+            # Midpoint of the two vessels: which one is on the left of the join depends on
+            # the grid, so the position of either alone would move with the cell size
+            "lat": pc.divide(pc.add(pairs["lat"], pairs["b_lat"]), 2.0),
+            "lon": pc.divide(pc.add(pairs["lon"], pairs["b_lon"]), 2.0),
             "sog": pc.max_element_wise(pairs["sog"], pairs["b_sog"]),
         }
     ).sort_by([("a", "ascending"), ("b", "ascending"), ("bin", "ascending")])
@@ -435,16 +462,43 @@ def classify_sts(
     return table
 
 
-def identity_day(silver_rows: pa.Table, mobile_types: tuple[str, ...]) -> pa.Table:
+def identity_day(
+    silver_rows: pa.Table, mobile_types: tuple[str, ...], max_rows: int = 1_000_000
+) -> pa.Table:
     """Per-vessel identity observed during the day (last value and number of distinct values).
+
+    The identity of a vessel only depends on its own messages, so the day is computed by
+    contiguous MMSI ranges: filtering then sorting the whole day at once copied it twice with
+    its text columns, 3.8 GB on 2025-05-08 (13.4 M rows), past the Airflow worker.
 
     Args:
         silver_rows: Silver columns mmsi, ts_utc, name, callsign, imo, ship_type, mobile_type
             and quality_flags.
         mobile_types: Accepted "Type of mobile" values.
+        max_rows: Rows computed together, at most (one vessel is never split).
 
     Returns:
         One row per MMSI: ``last_<field>`` and ``n_<field>s`` for each identity field.
+    """
+    if silver_rows.num_rows <= max_rows:
+        return _identity_of(silver_rows, mobile_types)
+    parts = [
+        _identity_of(rows_in_mmsi_range(silver_rows, first, last), mobile_types)
+        for first, last in mmsi_ranges(pc.drop_null(silver_rows["mmsi"]), max_rows)
+    ]
+    parts = [part for part in parts if part.num_rows]
+    return pa.concat_tables(parts) if parts else _identity_of(silver_rows.slice(0, 0), mobile_types)
+
+
+def _identity_of(silver_rows: pa.Table, mobile_types: tuple[str, ...]) -> pa.Table:
+    """Identity of a set of vessels in one pass (see ``identity_day``).
+
+    Args:
+        silver_rows: Silver identity columns of the vessels, every message of each.
+        mobile_types: Accepted "Type of mobile" values.
+
+    Returns:
+        One row per MMSI, sorted by MMSI.
     """
     wanted = pc.is_in(silver_rows["mobile_type"], value_set=pa.array(list(mobile_types)))
     valid_mmsi = pc.equal(

@@ -1,6 +1,8 @@
+import math
 from datetime import UTC, date, datetime, timedelta
 
 import pyarrow as pa
+import pytest
 
 from services.dma_pipeline.src.ais_dma import events, gold, silver
 
@@ -89,6 +91,49 @@ def test_sts_splits_a_pair_separated_by_a_long_absence():
     assert table.num_rows == 2
 
 
+@pytest.mark.parametrize("lat_max", [55.0, 70.0, 80.0])
+def test_sts_grid_row_height_does_not_depend_on_the_northernmost_position(lat_max):
+    # A single aberrant position far north used to grow both cell sides, and the per-cell
+    # self-join with them: 2025-05-08 took the events step past the worker's memory.
+    lat_step, lon_step = events._grid_steps(lat_max, 500.0)
+    assert lat_step == pytest.approx(math.degrees(500.0 / gold.EARTH_RADIUS_M))
+    assert lon_step == pytest.approx(lat_step / math.cos(math.radians(lat_max)))
+
+
+def test_sts_candidate_is_still_found_next_to_a_far_north_position():
+    spec = _pair(1, 2, 0, 120) + [(3, minute, 85.0, 12.0, 0.5) for minute in range(0, 121, 5)]
+    table = events.sts_candidates(_features(spec))
+    assert [(r["mmsi_a"], r["mmsi_b"]) for r in table.to_pylist()] == [(1, 2)]
+
+
+@pytest.mark.parametrize("axis", ["north_south", "east_west"])
+def test_sts_finds_vessels_499_m_apart_across_a_cell_border(axis):
+    # Given two slow vessels 499 m apart, the first one just below a cell border
+    lat_step, lon_step = events._grid_steps(55.0, 500.0)
+    angle = math.degrees(499.0 / gold.EARTH_RADIUS_M)
+    lat = math.floor(55.0 / lat_step) * lat_step - 1e-9
+    lon = math.floor(12.0 / lon_step) * lon_step - 1e-9
+    if axis == "north_south":
+        other = (lat + angle, lon)
+    else:
+        other = (lat, lon + angle / math.cos(math.radians(lat)))
+    spec = []
+    for minute in range(0, 121, 5):
+        spec += [(1, minute, lat, lon, 0.5), (2, minute, *other, 0.5)]
+
+    # When the candidates are searched
+    table = events.sts_candidates(_features(spec))
+
+    # Then the pair is found
+    assert table.num_rows == 1 and table.to_pylist()[0]["min_distance_m"] < 500.0
+
+
+def test_sts_mean_position_is_the_midpoint_of_the_two_vessels():
+    row = events.sts_candidates(_features(_pair(1, 2, 0, 120))).to_pylist()[0]
+    assert row["mean_latitude"] == pytest.approx(55.0 + CLOSE / 2)
+    assert row["mean_longitude"] == pytest.approx(12.0)
+
+
 def test_sts_with_nothing_slow_is_empty():
     assert events.sts_candidates(_features([(1, 0, 55.0, 12.0, 12.0)])).num_rows == 0
 
@@ -156,6 +201,28 @@ def test_identity_events_and_state():
     assert state[2]["name"] == "NEW NAME" and state[2]["last_seen_day"] == DAY
     assert state[6]["name"] == "GONE" and state[6]["last_seen_day"] == DAY - timedelta(days=1)
     assert state[4]["imo"] == 9074729
+
+
+def test_identity_computed_by_vessel_slices_matches_a_single_pass():
+    # Given vessels whose messages come out of time order, some with several names
+    rows = _identity_rows([
+        (5, 30, "FIVE B", "FFFF", None, "Cargo", "Class A", 0),
+        (1, 30, "BETA", "DDDD", None, "Cargo", "Class A", 0),
+        (3, 0, "THREE", None, 9074729, "Tanker", "Class B", 0),
+        (1, 0, "ALPHA", "DDDD", None, "Cargo", "Class A", 0),
+        (5, 0, "FIVE A", "FFFF", None, "Cargo", "Class A", 0),
+        (4, 0, "BASE", None, None, None, "Base Station", 0),
+        (2, 0, "BAD", None, None, None, "Class A", silver.FLAG_MMSI_INVALID),
+        (3, 10, None, "GGGG", None, "Tanker", "Class B", 0),
+    ])  # fmt: skip
+    single = events.identity_day(rows, ("Class A", "Class B"))
+
+    # When the identity is computed two rows at a time
+    sliced = events.identity_day(rows, ("Class A", "Class B"), max_rows=2)
+
+    # Then it is the same, row for row
+    assert sliced.to_pylist() == single.to_pylist()
+    assert sliced.schema == single.schema
 
 
 def test_identity_with_no_rows():

@@ -224,6 +224,7 @@ def _events(ctx: Context, day: date) -> dict[str, Any]:
         ports=events.port_cells(features, settings.sts_port_cell_deg, settings.sts_port_min_moored),
         cell_deg=settings.sts_port_cell_deg,
     )
+    del features  # done with Gold: free it before the Silver day is read for the identity
     previous = _previous_state(
         ctx, day, identity_state_key(ctx.root, day - timedelta(days=1)), "identity state"
     )
