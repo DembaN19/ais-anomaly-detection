@@ -10,6 +10,7 @@ not judgements: a gap, a jump or a speed inconsistency is not proof of anything.
 from __future__ import annotations
 
 import math
+from collections.abc import Iterator
 
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -184,18 +185,44 @@ def compute_features(
     Returns:
         A table with FEATURE_SCHEMA, sorted by (mmsi, ts_utc), carry rows excluded.
     """
+    parts = list(feature_slices(rows, carry, gap_threshold_s, jump_speed_knots, max_rows))
+    return parts[0] if len(parts) == 1 else pa.concat_tables(parts)
+
+
+def feature_slices(
+    rows: pa.Table,
+    carry: pa.Table | None,
+    gap_threshold_s: int,
+    jump_speed_knots: float,
+    max_rows: int = 1_000_000,
+) -> Iterator[pa.Table]:
+    """Yield the features of a day one contiguous MMSI range at a time, in (mmsi, ts_utc) order.
+
+    Put end to end, the slices are ``compute_features``. A caller that writes each slice as it
+    comes never holds the whole day of features: past 9.8 M rows (2025-01-16) the whole table
+    next to the rows took the Airflow worker beyond its memory.
+
+    Args:
+        rows: Vessel rows of the day (see ``select_vessel_rows``).
+        carry: Last message per vessel of the previous day, or None for the first day.
+        gap_threshold_s: Silence from which a message is flagged ``is_ais_gap``.
+        jump_speed_knots: Calculated speed from which a message is flagged ``is_position_jump``.
+        max_rows: Rows computed together, at most (one vessel is never split).
+
+    Yields:
+        Tables with FEATURE_SCHEMA, carry rows excluded; a single (maybe empty) one for a
+        day of at most ``max_rows`` rows.
+    """
     if rows.num_rows <= max_rows:
-        return _features_of(rows, carry, gap_threshold_s, jump_speed_knots)
-    parts = [
-        _features_of(
+        yield _features_of(rows, carry, gap_threshold_s, jump_speed_knots)
+        return
+    for first, last in mmsi_ranges(rows["mmsi"], max_rows):
+        yield _features_of(
             rows_in_mmsi_range(rows, first, last),
             None if carry is None else rows_in_mmsi_range(carry, first, last),
             gap_threshold_s,
             jump_speed_knots,
         )
-        for first, last in mmsi_ranges(rows["mmsi"], max_rows)
-    ]
-    return pa.concat_tables(parts)
 
 
 def _features_of(

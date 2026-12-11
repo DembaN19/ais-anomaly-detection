@@ -34,4 +34,6 @@ def ctx(tmp_path, server):
     manifest = Manifest(engine)
     manifest.ensure()
     client = httpx.Client(transport=httpx.MockTransport(server))
-    return pipeline.Context(settings, filesystem, root, manifest, engine, client)
+    # The archive days are recent: a partial weather can still be completed by the daily run
+    today = START + timedelta(days=3)
+    return pipeline.Context(settings, filesystem, root, manifest, engine, client, today=today)

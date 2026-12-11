@@ -5,7 +5,9 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import subprocess
 import sys
+from collections.abc import Callable
 from datetime import UTC, date, datetime, timedelta
 
 import sqlalchemy as sa
@@ -22,6 +24,72 @@ def _yesterday() -> date:
 
 def _day(value: str) -> date:
     return date.fromisoformat(value)
+
+
+class ChildProcessDayRunner:
+    """Process a day with each group of layers in a fresh Python process.
+
+    Like a test with its own set-up, every group starts from nothing: the child builds its
+    own context (settings, store, database) from the environment, runs one group of
+    ``pipeline.STEP_GROUPS`` and exits, which gives all its memory back to the system. Steps
+    share nothing but the manifest and the store, so a step never runs on what the previous
+    one left in memory (Silver then Gold in one process went past the Airflow worker's RAM).
+    """
+
+    def __init__(
+        self,
+        python: str = sys.executable,
+        run: Callable[..., subprocess.CompletedProcess] = subprocess.run,
+    ) -> None:
+        """Set the interpreter and the process launcher (a fake one in the tests).
+
+        Args:
+            python: Interpreter of the child processes.
+            run: Function with the signature of ``subprocess.run``.
+        """
+        self.python = python
+        self.run = run
+
+    def __call__(
+        self, ctx: pipeline.Context | None, day: date, force: bool = False
+    ) -> dict[str, str]:
+        """Run each group of a day once, in order, in its own child process.
+
+        Args:
+            ctx: Context of the parent; unused, each child builds its own.
+            day: Archive day.
+            force: Redo the day; only the first child gets it, the later layers being then
+                pending in the manifest.
+
+        Returns:
+            "ran" or "skipped" for each layer.
+
+        Raises:
+            subprocess.CalledProcessError: If a child fails or is killed (the later groups
+                are then not run).
+        """
+        outcome: dict[str, str] = {}
+        for group in range(len(pipeline.STEP_GROUPS)):
+            outcome.update(self._run_group(day, group, force and group == 0))
+        return outcome
+
+    def _run_group(self, day: date, group: int, force: bool) -> dict[str, str]:
+        """Run one group of layers of a day in a child process.
+
+        Args:
+            day: Archive day.
+            group: Index of the group in ``pipeline.STEP_GROUPS``.
+            force: Pass ``--force`` to the child.
+
+        Returns:
+            The child's outcome (its last line of output, in JSON).
+        """
+        command = [
+            self.python, "-m", "services.dma_pipeline.src.ais_dma.cli", "process-day",
+            "--group", str(group), *(["--force"] if force else []), "--day", day.isoformat(),
+        ]  # fmt: skip
+        completed = self.run(command, check=True, stdout=subprocess.PIPE, text=True)
+        return json.loads(completed.stdout.strip().splitlines()[-1])
 
 
 def build_context(settings: DmaSettings) -> pipeline.Context:
@@ -67,6 +135,7 @@ def main(argv: list[str] | None = None) -> int:
     one = sub.add_parser("process-day", help="run the missing layers of one day")
     one.add_argument("--day", type=_day, required=True)
     one.add_argument("--force", action="store_true")
+    one.add_argument("--group", type=int, default=None, help="run only this step group")
     back = sub.add_parser("backfill", help="process the whole history, resuming")
     back.add_argument("--start", type=_day, default=None)
     back.add_argument("--end", type=_day, default=None, help="default: yesterday")
@@ -116,7 +185,8 @@ def main(argv: list[str] | None = None) -> int:
 
     ctx = build_context(settings)
     if args.command == "process-day":
-        print(pipeline.process_day(ctx, args.day, force=args.force))
+        outcome = pipeline.process_day(ctx, args.day, force=args.force, group=args.group)
+        print(json.dumps(outcome))
         return 0
     if args.command == "backfill":
         start = args.start or settings.start_date
@@ -126,16 +196,19 @@ def main(argv: list[str] | None = None) -> int:
             args.end or _yesterday(),
             force=args.force,
             continue_on_error=args.continue_on_error,
+            run_day=ChildProcessDayRunner(),
         )
         print({key: len(days) for key, days in result.items()})
         return 1 if result["failed"] else 0
     if args.command == "daily":
-        print(pipeline.daily(ctx, args.date or _yesterday()))
+        print(pipeline.daily(ctx, args.date or _yesterday(), ChildProcessDayRunner()))
         return 0
     if args.command in {"train-iforest", "train-sequence", "models"}:
         return _models_command(ctx, args)
     if args.command == "rescore":
-        result = pipeline.rescore(ctx, args.start, args.end or _yesterday())
+        result = pipeline.rescore(
+            ctx, args.start, args.end or _yesterday(), ChildProcessDayRunner()
+        )
         print({key: len(days) for key, days in result.items()})
         return 1 if result["failed"] else 0
     if args.command == "risk-profile":
@@ -157,7 +230,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.command == "refresh-weather":
         start = args.start or settings.start_date
-        result = pipeline.refresh_weather(ctx, start, args.end or _yesterday())
+        result = pipeline.refresh_weather(
+            ctx, start, args.end or _yesterday(), ChildProcessDayRunner()
+        )
         print({str(day): status for day, status in result.items()})
         return 0
     start, end = args.start or settings.start_date, args.end or _yesterday()

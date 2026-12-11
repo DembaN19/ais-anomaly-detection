@@ -126,6 +126,63 @@ def test_force_redoes_every_layer(ctx):
     assert set(pipeline.process_day(ctx, START, force=True).values()) == {"ran"}
 
 
+def test_one_process_per_group_completes_the_day_like_a_single_run(ctx):
+    # Given a day never processed
+    outcome = {}
+
+    # When each call runs one group of layers, in order
+    for group in range(len(pipeline.STEP_GROUPS)):
+        outcome.update(pipeline.process_day(ctx, START, group=group))
+
+    # Then the day is complete exactly as after a single run
+    assert outcome == dict.fromkeys(pipeline.STEP_ORDER, "ran")
+    assert _status(ctx, START) == ["ok"] * 6 + ["disabled", "ok"]
+    with ctx.engine.connect() as conn:
+        assert conn.execute(sa.text("select count(*) from gold_vessel_day")).scalar() == 2
+
+
+def test_a_group_that_ran_sends_the_later_layers_back_to_pending(ctx):
+    # Given a complete day
+    pipeline.process_day(ctx, START)
+
+    # When its first group is redone on its own
+    outcome = pipeline.process_day(ctx, START, force=True, group=0)
+
+    # Then the processes of the later groups see their layers as still to do
+    assert outcome == {"bronze": "ran", "silver": "ran"}
+    assert _status(ctx, START) == ["ok", "ok"] + ["pending"] * 6
+    assert pipeline.process_day(ctx, START, group=1) == {"gold": "ran"}
+
+
+def test_partial_weather_runs_once_per_group_and_the_later_groups_still_run(
+    ctx, server, monkeypatch
+):
+    # Given a weather source that refuses every request
+    monkeypatch.setattr(weather.time, "sleep", lambda _s: None)
+    server.weather_status = 429
+    weather_group = next(i for i, group in enumerate(pipeline.STEP_GROUPS) if "weather" in group)
+
+    # When the day is processed one group per call
+    outcomes = [
+        pipeline.process_day(ctx, START, group=group) for group in range(len(pipeline.STEP_GROUPS))
+    ]
+
+    # Then the weather is partial but every later layer ran
+    assert outcomes[weather_group] == {"weather": "ran"}
+    assert ctx.manifest.get(START)["weather_status"] == "partial"
+    assert _status(ctx, START)[5:] == ["ok", "disabled", "ok"]
+
+
+def test_backfill_skips_a_complete_day_without_calling_the_day_runner(ctx):
+    pipeline.process_day(ctx, START)
+
+    def must_not_run(*_args: object) -> dict[str, str]:
+        raise AssertionError("a complete day was processed again")
+
+    result = pipeline.backfill(ctx, START, START, run_day=must_not_run)
+    assert result["skipped"] == [START]
+
+
 def test_archive_url_requires_a_base():
     with pytest.raises(source.SourceError, match="DMA_BASE_URL"):
         source.archive_url(DmaSettings(base_url=""), START)
@@ -350,6 +407,26 @@ def test_a_day_with_partial_weather_keeps_its_detail(lean, server, monkeypatch):
     pipeline.process_day(lean, START)
     assert lean.manifest.get(START)["detail_status"] == "kept"
     assert exists(lean.filesystem, gold_key(lean.root, START))
+
+
+def test_an_old_day_with_partial_weather_is_final_and_purged(lean, server, monkeypatch):
+    # Given a day older than the window in which the daily run completes the weather
+    monkeypatch.setattr(weather.time, "sleep", lambda _s: None)
+    lean.today = START + timedelta(days=lean.settings.weather_refresh_days + 1)
+    server.weather_status = 429
+
+    # When it is processed and its weather stays partial
+    pipeline.process_day(lean, START)
+
+    # Then its detail is purged like a complete day's, and it is not redone
+    record = lean.manifest.get(START)
+    assert record["weather_status"] == "partial" and record["detail_status"] == "purged"
+    for key in (silver_key, gold_key, gold_weather_key):
+        assert not exists(lean.filesystem, key(lean.root, START))
+    assert pipeline.is_complete(lean, START)
+    asked = len(server.weather_requests)
+    assert set(pipeline.process_day(lean, START).values()) == {"skipped"}
+    assert len(server.weather_requests) == asked
 
 
 def test_fake_archive_is_identical_whatever_the_time_it_is_built(monkeypatch):
