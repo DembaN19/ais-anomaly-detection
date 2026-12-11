@@ -3,7 +3,7 @@ from datetime import UTC, date, datetime, timedelta
 import httpx
 import pyarrow as pa
 import pytest
-from dma_fakes import weather_response
+from dma_fakes import DAY_LIMIT, weather_response
 
 from services.dma_pipeline.src.ais_dma import weather
 
@@ -153,3 +153,25 @@ def test_a_refused_request_raises_a_weather_error(monkeypatch):
     client = httpx.Client(transport=httpx.MockTransport(lambda r: weather_response(r, 429)))
     with pytest.raises(weather.WeatherSourceError, match="429"):
         weather.fetch_cells(client, weather.ERA5, [(1, 1)], DAY, DAY, STEP)
+
+
+def test_a_spent_daily_quota_raises_at_once_without_retrying(monkeypatch):
+    # Given an Open-Meteo whose daily quota is spent
+    monkeypatch.setattr(weather.time, "sleep", lambda _s: pytest.fail("no retry expected"))
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        return weather_response(request, 429, DAY_LIMIT)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    # When cells are fetched / Then the quota error is raised after a single request
+    with pytest.raises(weather.WeatherQuotaError, match="Daily"):
+        weather.fetch_cells(client, weather.ERA5, [(1, 1)], DAY, DAY, STEP)
+    assert len(calls) == 1
+
+
+def test_in_bbox_keeps_the_positions_inside_and_drops_null_ones():
+    table = pa.table({"latitude": [55.0, 60.0, None, 53.5], "longitude": [12.0, 12.0, 12.0, 3.0]})
+    mask = weather.in_bbox(table, (3.0, 53.5, 17.0, 59.0))
+    assert mask.to_pylist() == [True, False, False, True]

@@ -40,9 +40,13 @@ def identity_state_key(root: str, day: date) -> str:
     return f"{root}/gold_ml/state/identity/date={day:%Y-%m-%d}/part.parquet"
 
 
-def weather_cache_key(root: str, source: str, day: date) -> str:
-    """Key of the cached hourly weather of a source for the month of ``day``."""
-    return f"{root}/bronze_weather/{source}/month={day:%Y-%m}/part.parquet"
+def weather_cache_key(root: str, source: str, day: date, grid_deg: float) -> str:
+    """Key of the cached hourly weather of a source, grid and month of ``day``.
+
+    The grid is in the key: the cells are grid indices, so a cache of another grid would be
+    read as wrong positions.
+    """
+    return f"{root}/bronze_weather/{source}/grid={grid_deg:g}/month={day:%Y-%m}/part.parquet"
 
 
 def gold_weather_key(root: str, day: date) -> str:

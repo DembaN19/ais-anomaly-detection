@@ -276,8 +276,9 @@ def _refresh_cache(
 ) -> pa.Table:
     """Cached hours of the day's month for a source, fetching the stale cells first.
 
-    A refused request (quota, outage) is logged and leaves the cache as it is: the missing
-    hours show up as ``<source>_missing`` and the day is re-enriched later.
+    A refused request (outage) is logged and leaves the cache as it is: the missing hours show
+    up as ``<source>_missing`` and the day is re-enriched later. A spent quota fails the day
+    instead: an old day with partial weather is final, so it would never get the hours.
 
     Args:
         ctx: Run context.
@@ -289,12 +290,14 @@ def _refresh_cache(
         The cached rows of the month (after the update).
     """
     settings = ctx.settings
-    key = weather_cache_key(ctx.root, source_def.name, day)
+    key = weather_cache_key(ctx.root, source_def.name, day, settings.weather_grid_deg)
     cache = (
         read_parquet(ctx.filesystem, key)
         if exists(ctx.filesystem, key)
         else weather.cache_schema(source_def).empty_table()
     )
+    if settings.weather_cache_only:
+        return cache
     windows: dict[tuple[date, date], list[tuple[int, int]]] = {}
     today = datetime.now(UTC).date()
     for cell, last_hour in weather.stale_cells(cache, cells, day).items():
@@ -305,6 +308,8 @@ def _refresh_cache(
             fetched = weather.fetch_cells(
                 client, source_def, stale, first, last, settings.weather_grid_deg
             )
+        except weather.WeatherQuotaError:
+            raise
         except (weather.WeatherSourceError, httpx.HTTPError) as exc:
             logger.warning("weather %s %s: %s", source_def.name, day, exc)
             break
@@ -315,7 +320,11 @@ def _refresh_cache(
 
 
 def _weather(ctx: Context, day: date) -> dict[str, Any]:
-    """Join the weather valid at or before each observation (status ``partial`` if gaps)."""
+    """Join the weather valid at or before each observation (status ``partial`` if gaps).
+
+    With ``weather_bbox`` only the cells inside it are asked, and only the observations inside
+    it count as missing.
+    """
     settings = ctx.settings
     if not settings.weather_sources:
         return {"status": "disabled"}
@@ -323,16 +332,18 @@ def _weather(ctx: Context, day: date) -> dict[str, Any]:
         ctx.filesystem, gold_key(ctx.root, day), ["mmsi", "ts_utc", "latitude", "longitude"]
     )
     keys = weather.observation_keys(features, settings.weather_grid_deg)
-    cells = weather.cells_of(keys)
+    bbox = settings.weather_bbox
+    cells = weather.cells_of(keys if bbox is None else keys.filter(weather.in_bbox(keys, bbox)))
     caches = {
         name: _refresh_cache(ctx, weather.SOURCES[name], cells, day)
         for name in settings.weather_sources
     }
     joined = weather.join_weather(keys, caches)
     write_parquet(ctx.filesystem, gold_weather_key(ctx.root, day), joined)
+    counted = joined if bbox is None else joined.filter(weather.in_bbox(joined, bbox))
     missing = 0
     for name in settings.weather_sources:
-        missing += pc.sum(pc.cast(joined[f"{name}_missing"], pa.int64())).as_py() or 0
+        missing += pc.sum(pc.cast(counted[f"{name}_missing"], pa.int64())).as_py() or 0
     return {"status": "partial" if missing else "ok", "rows_weather_missing": missing}
 
 

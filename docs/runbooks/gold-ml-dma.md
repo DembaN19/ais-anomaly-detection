@@ -96,18 +96,28 @@ maximale, nombre d'événements par jour (en particulier les candidats STS, voir
 
 Pour chaque observation Gold, la valeur horaire de la cellule de grille (`DMA_WEATHER_GRID_DEG`,
 0,25° par défaut, la résolution d'ERA5) valide au début de son heure, donc jamais postérieure au
-message. Chaque ligne de `gold_ml/weather/date=…` garde l'heure de validité, l'écart
+message. Seules les cellules de `DMA_WEATHER_BBOX` sont demandées (par défaut la bbox de la zone
+`danish_waters` élargie de 0,5°, pour qu'une heure-navire retenue par le filtre de zone, sur sa
+position moyenne, ait la météo de toutes ses observations) ; les observations hors bbox restent
+`missing` sans rendre le jour `partial`. Jusqu'au 2025-06-30, la météo a été demandée pour toutes
+les cellules : mêmes valeurs dans la zone. Chaque ligne de `gold_ml/weather/date=…` garde l'heure de validité, l'écart
 (`weather_lag_s`), la distance au point de grille, la méthode, la version et un indicateur
 `era5_missing` / `marine_missing`. Les valeurs sont mises en cache par source et par mois
-(`bronze_weather/<source>/month=AAAA-MM/`) : une cellule n'est demandée qu'une fois par mois.
+(`bronze_weather/<source>/grid=<pas>/month=AAAA-MM/`) : une cellule n'est demandée qu'une fois
+par mois. `DMA_WEATHER_CACHE_ONLY=true` rejoue la jointure à partir du cache seul, sans appel :
+pour retraiter des jours déjà enrichis sans dépenser de quota.
 
 - La visibilité n'existe pas en historique (étape 1) : elle n'est pas demandée.
 - ERA5 est publié avec ~5 jours de retard : les heures non publiées ne sont pas mises en cache, le
   jour est marqué `partial` et le DAG quotidien le reprend pendant `DMA_WEATHER_REFRESH_DAYS`.
 - Sur terre, Marine renvoie des valeurs nulles : la ligne n'est pas `missing`, la valeur est nulle.
-- Quota gratuit (usage non commercial, 10 000 appels/jour, chaque point compte) : en cas de refus,
-  le jour reste `partial` sans bloquer le reste. Reprendre plus tard :
-  `cli refresh-weather --start AAAA-MM-JJ --end AAAA-MM-JJ`.
+- Quota gratuit (usage non commercial, 10 000 appels/jour, chaque point compte, une période de plus
+  de 2 semaines compte plusieurs fois ; ~1 100 à 1 300 cellules par source dans la bbox,
+  soit environ 5 000 appels par mois traité) :
+  - quota journalier ou horaire épuisé : l'étape météo échoue (`failed`) et le backfill s'arrête,
+    car un jour ancien `partial` serait définitif ; relancer après la remise à zéro (minuit UTC) ;
+  - autre refus (panne, limite par minute après relances) : le jour reste `partial` sans bloquer
+    le reste. Reprendre plus tard : `cli refresh-weather --start AAAA-MM-JJ --end AAAA-MM-JJ`.
 - `DMA_WEATHER_SOURCES=` (vide) désactive la météo (statut `disabled`).
 
 ## Référentiels et rapprochement de sanctions
@@ -238,6 +248,8 @@ prédiction de référence ne se reproduit pas (artefact corrompu, bibliothèque
 | `DMA_KEEP_ARCHIVES` | false | Conserver les ZIP dans `bronze_dma/` |
 | `DMA_WEATHER_SOURCES` | `era5,marine` | Sources météo jointes (vide : désactivé) |
 | `DMA_WEATHER_GRID_DEG` | 0.25 | Pas de la grille des cellules météo |
+| `DMA_WEATHER_BBOX` | 2.5,53,17.5,59.5 | lon_min,lat_min,lon_max,lat_max des cellules demandées ; vide = toutes |
+| `DMA_WEATHER_CACHE_ONLY` | false | Jointure depuis le cache seul, sans appel Open-Meteo |
 | `DMA_WEATHER_LAG_DAYS` | 10 | Heures entièrement nulles plus récentes : considérées non publiées |
 | `DMA_RISK_WINDOW_DAYS` | 30 | Fenêtre du profil par navire et des KPI |
 | `DMA_MODEL_ZONE` | `danish_waters` | Zone des modèles qui notent les jours |
