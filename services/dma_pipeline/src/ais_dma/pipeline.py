@@ -74,6 +74,7 @@ class Context:
     archives: dict[date, source.Archive] = field(default_factory=dict)
     models: dict[tuple[str, str], scoring.LoadedModel] = field(default_factory=dict)
     scratch: Path | None = None
+    today: date = field(default_factory=lambda: datetime.now(UTC).date())
 
 
 def _download(ctx: Context, day: date) -> source.Archive:
@@ -392,9 +393,7 @@ def _purge_detail(ctx: Context, day: date) -> bool:
         True when the day was purged (every layer ok or disabled), False otherwise.
     """
     record = ctx.manifest.get(day) or {}
-    if ctx.settings.keep_detail or any(
-        record.get(f"{layer}_status") not in _DONE for layer in STEP_ORDER
-    ):
+    if ctx.settings.keep_detail or not all(_done(ctx, day, layer, record) for layer in STEP_ORDER):
         return False
     for key in _detail_keys(ctx, day):
         if exists(ctx.filesystem, key):
@@ -482,7 +481,31 @@ STEP_GROUPS = (
     ("load",),
 )  # fmt: skip
 DayRunner = Callable[["Context", date, bool], dict[str, str]]
-_DONE = {"ok", "disabled"}  # "partial" (weather not yet published) is redone on every run
+_DONE = {"ok", "disabled"}
+
+
+def _done(ctx: Context, day: date, layer: str, record: dict[str, Any]) -> bool:
+    """Whether a layer of a day needs no more run.
+
+    A partial weather (not yet published, or a cell the source has no data for) is redone by
+    every run while the daily run may still complete it, ``weather_refresh_days``; past that
+    it is final. Without this bound, every partial day of a backfill kept its detail until the
+    store was full (2025-06-30: 90 days, 55 GB) and was redone at every restart.
+
+    Args:
+        ctx: Run context.
+        day: Archive day.
+        layer: Layer name.
+        record: Manifest row of the day.
+
+    Returns:
+        True when the layer is ok, disabled, or partial weather older than the window.
+    """
+    status = record.get(f"{layer}_status")
+    if status in _DONE:
+        return True
+    window_start = ctx.today - timedelta(days=ctx.settings.weather_refresh_days)
+    return layer == "weather" and status == "partial" and day < window_start
 
 
 def _run_layers(
@@ -499,7 +522,7 @@ def _run_layers(
         ctx.manifest.mark(day, detail_status="kept")
     for layer, step in steps.items():
         record = ctx.manifest.get(day) or {}
-        done = record.get(f"{layer}_status") in _DONE
+        done = _done(ctx, day, layer, record)
         if not stale and done and present[layer]():
             outcome[layer] = "skipped"
             continue
@@ -536,14 +559,14 @@ def _needs_detail_again(ctx: Context, day: date, present: dict[str, Callable[[],
         return False
     record = ctx.manifest.get(day) or {}
     for layer in STEP_ORDER:
-        if record.get(f"{layer}_status") in _DONE and present[layer]():
+        if _done(ctx, day, layer, record) and present[layer]():
             continue
         return layer in _DETAIL_LAYERS
     return False
 
 
 def is_complete(ctx: Context, day: date) -> bool:
-    """True when every layer of the day is ok (or disabled) and its output is there.
+    """True when every layer of the day is done (see ``_done``) and its output is there.
 
     Args:
         ctx: Run context.
@@ -554,7 +577,7 @@ def is_complete(ctx: Context, day: date) -> bool:
     """
     record = ctx.manifest.get(day) or {}
     present = _outputs(ctx, day)
-    return all(record.get(f"{layer}_status") in _DONE and present[layer]() for layer in STEP_ORDER)
+    return all(_done(ctx, day, layer, record) and present[layer]() for layer in STEP_ORDER)
 
 
 def backfill(

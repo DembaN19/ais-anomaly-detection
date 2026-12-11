@@ -409,6 +409,26 @@ def test_a_day_with_partial_weather_keeps_its_detail(lean, server, monkeypatch):
     assert exists(lean.filesystem, gold_key(lean.root, START))
 
 
+def test_an_old_day_with_partial_weather_is_final_and_purged(lean, server, monkeypatch):
+    # Given a day older than the window in which the daily run completes the weather
+    monkeypatch.setattr(weather.time, "sleep", lambda _s: None)
+    lean.today = START + timedelta(days=lean.settings.weather_refresh_days + 1)
+    server.weather_status = 429
+
+    # When it is processed and its weather stays partial
+    pipeline.process_day(lean, START)
+
+    # Then its detail is purged like a complete day's, and it is not redone
+    record = lean.manifest.get(START)
+    assert record["weather_status"] == "partial" and record["detail_status"] == "purged"
+    for key in (silver_key, gold_key, gold_weather_key):
+        assert not exists(lean.filesystem, key(lean.root, START))
+    assert pipeline.is_complete(lean, START)
+    asked = len(server.weather_requests)
+    assert set(pipeline.process_day(lean, START).values()) == {"skipped"}
+    assert len(server.weather_requests) == asked
+
+
 def test_fake_archive_is_identical_whatever_the_time_it_is_built(monkeypatch):
     """Given two builds of the same day's archive, when the clock moved between them,
     then the bytes (and so the SHA-256 the manifest checks) are identical."""
