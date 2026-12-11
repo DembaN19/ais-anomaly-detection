@@ -302,6 +302,17 @@ def test_weather_bbox_from_env(monkeypatch, value, expected):
     assert DmaSettings.from_env().weather_bbox == expected
 
 
+@pytest.mark.parametrize(
+    ("value", "expected"), [(None, ""), ("http://open-meteo:8080", "http://open-meteo:8080")]
+)
+def test_weather_api_url_from_env(monkeypatch, value, expected):
+    if value is None:
+        monkeypatch.delenv("DMA_WEATHER_API_URL", raising=False)
+    else:
+        monkeypatch.setenv("DMA_WEATHER_API_URL", value)
+    assert DmaSettings.from_env().weather_api_url == expected
+
+
 def test_weather_bbox_needs_four_numbers(monkeypatch):
     monkeypatch.setenv("DMA_WEATHER_BBOX", "1,2,3")
     with pytest.raises(ValueError, match="4 numbers"):
@@ -416,6 +427,17 @@ def test_cache_only_weather_joins_the_cache_without_asking(ctx, server):
     pipeline.process_day(ctx, START, force=True)
     # Then nothing is asked and the day gets the cached values
     assert len(server.weather_requests) == asked
+    assert ctx.manifest.get(START)["weather_status"] == "ok"
+
+
+def test_weather_is_asked_to_the_configured_open_meteo_server(ctx, server):
+    # Given a self-hosted Open-Meteo server
+    ctx.settings = replace(ctx.settings, weather_api_url="http://open-meteo:8080/")
+    # When a day is processed
+    pipeline.process_day(ctx, START)
+    # Then every weather request goes to it, on the public API paths
+    assert {(url.host, url.port) for url in server.weather_requests} == {("open-meteo", 8080)}
+    assert {url.path for url in server.weather_requests} == {"/v1/archive", "/v1/marine"}
     assert ctx.manifest.get(START)["weather_status"] == "ok"
 
 

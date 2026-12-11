@@ -106,6 +106,9 @@ class DmaSettings:
             observations. None asks every cell with observations (DMA_WEATHER_BBOX="").
         weather_cache_only: Join only the cached weather, never ask Open-Meteo: replays the
             weather of days already enriched without spending quota (DMA_WEATHER_CACHE_ONLY).
+        weather_api_url: Base URL of the Open-Meteo server asked, such as the self-hosted
+            ``http://open-meteo:8080`` of the stack (no quota, same values); empty asks the
+            public API (DMA_WEATHER_API_URL).
         weather_lag_days: Publication delay: all-null hours more recent than this are refetched.
         weather_refresh_days: How far back the daily run re-enriches days with partial weather.
         referential_sources: Sanctions / vessel lists snapshotted (see ``referentials``).
@@ -152,6 +155,7 @@ class DmaSettings:
     weather_grid_deg: float = 0.25
     weather_bbox: tuple[float, float, float, float] | None = (2.5, 53.0, 17.5, 59.5)
     weather_cache_only: bool = False
+    weather_api_url: str = ""
     weather_lag_days: int = 10
     weather_refresh_days: int = 14
     referential_sources: tuple[str, ...] = ("uk_fcdo", "us_ofac_sdn", "opensanctions_maritime")
@@ -232,6 +236,7 @@ class DmaSettings:
             weather_grid_deg=float(env("DMA_WEATHER_GRID_DEG", defaults.weather_grid_deg)),
             weather_bbox=_bbox(env("DMA_WEATHER_BBOX"), defaults.weather_bbox),
             weather_cache_only=env("DMA_WEATHER_CACHE_ONLY", "false").lower() == "true",
+            weather_api_url=env("DMA_WEATHER_API_URL", defaults.weather_api_url),
             weather_lag_days=int(env("DMA_WEATHER_LAG_DAYS", defaults.weather_lag_days)),
             referential_sources=_names(
                 env("DMA_REFERENTIAL_SOURCES"), defaults.referential_sources

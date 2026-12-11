@@ -5,7 +5,7 @@ danoise (eaux danoises) pour le ML. Plan et décisions : `docs/architecture/gold
 
 Mention obligatoire de la source (conditions DMA) : *Contains data from the Danish Maritime
 Authority that is used in accordance with the conditions for the use of Danish public data.*
-Météo : Open-Meteo (CC BY 4.0, usage non commercial).
+Météo : Open-Meteo (CC BY 4.0), servi par une instance auto-hébergée (voir Météo).
 
 ## Lancer le Gold ML complet (données + modèles)
 
@@ -119,6 +119,37 @@ pour retraiter des jours déjà enrichis sans dépenser de quota.
   - autre refus (panne, limite par minute après relances) : le jour reste `partial` sans bloquer
     le reste. Reprendre plus tard : `cli refresh-weather --start AAAA-MM-JJ --end AAAA-MM-JJ`.
 - `DMA_WEATHER_SOURCES=` (vide) désactive la météo (statut `disabled`).
+
+### Serveur Open-Meteo auto-hébergé (sans quota)
+
+Dans la stack, la météo est demandée au service `open-meteo` (`DMA_WEATHER_API_URL=http://open-meteo:8080`,
+défini dans `docker-compose.yml`) : le serveur officiel d'Open-Meteo, qui répond `/v1/archive` et
+`/v1/marine` exactement comme l'API publique, sans quota. `open-meteo-sync`
+(`docker/open-meteo/sync.sh`) le remplit depuis le bucket open-data d'Open-Meteo
+(`s3://openmeteo`, CC BY 4.0) avec seulement ce que l'API publique utilise pour nos variables :
+
+| Modèle | Variables stockées | Sert |
+|---|---|---|
+| `copernicus_era5` | vent u/v 10 m, rafales, pression, température 2 m | `models=era5` de `/v1/archive` |
+| `meteofrance_wave` | hauteur, direction, période des vagues, houle | best match de `/v1/marine` |
+| `meteofrance_currents` | courant u/v | best match de `/v1/marine` |
+| `copernicus_dem90` (bandes `lat_52` à `lat_60`) | altitude 90 m | choix de la cellule et correction de température |
+
+La synchro se limite à `OPEN_METEO_BBOX` (52,1.5,60.5,18.5 : bbox météo + 1°, sinon les cellules
+du bord, que l'API va chercher chez le voisin, reviennent nulles) et aux fichiers des
+`OPEN_METEO_PAST_DAYS` derniers jours (760 : depuis le début du backfill). Elle occupe ~1 Go (dont
+0,9 Go de relief) et prend de 10 à 40 min au premier démarrage, puis vérifie les nouveaux fichiers
+toutes les `OPEN_METEO_REPEAT_MINUTES` (360).
+
+Vérifié le 2026-12-11 sur juillet 2025 : 300 cellules ERA5 et 150 cellules Marine prises au
+hasard dans le cache de l'API publique, valeurs identiques à 100 % (écart maximal 0,0).
+
+- **Attendre la fin de la première synchro** avant de lancer un traitement :
+  `docker compose logs open-meteo-sync | grep "files completed"` doit lister les trois modèles.
+  Sinon le serveur répond des valeurs nulles, et un jour ancien `partial` est définitif.
+- `DMA_WEATHER_API_URL=` (vide, dans `.env`) revient à l'API publique et à son quota.
+- Un départ du backfill avant `today - OPEN_METEO_PAST_DAYS` demande d'augmenter
+  `OPEN_METEO_PAST_DAYS` (`--year` n'est pas utilisé : il télécharge des années entières).
 
 ## Référentiels et rapprochement de sanctions
 
@@ -250,6 +281,10 @@ prédiction de référence ne se reproduit pas (artefact corrompu, bibliothèque
 | `DMA_WEATHER_GRID_DEG` | 0.25 | Pas de la grille des cellules météo |
 | `DMA_WEATHER_BBOX` | 2.5,53,17.5,59.5 | lon_min,lat_min,lon_max,lat_max des cellules demandées ; vide = toutes |
 | `DMA_WEATHER_CACHE_ONLY` | false | Jointure depuis le cache seul, sans appel Open-Meteo |
+| `DMA_WEATHER_API_URL` | (public) ; `http://open-meteo:8080` dans la stack | Serveur Open-Meteo interrogé |
+| `OPEN_METEO_BBOX` | 52,1.5,60.5,18.5 | lat_min,lon_min,lat_max,lon_max synchronisés par `open-meteo-sync` |
+| `OPEN_METEO_PAST_DAYS` | 760 | Ancienneté maximale des fichiers synchronisés |
+| `OPEN_METEO_REPEAT_MINUTES` | 360 | Intervalle de vérification des nouveaux fichiers |
 | `DMA_WEATHER_LAG_DAYS` | 10 | Heures entièrement nulles plus récentes : considérées non publiées |
 | `DMA_RISK_WINDOW_DAYS` | 30 | Fenêtre du profil par navire et des KPI |
 | `DMA_MODEL_ZONE` | `danish_waters` | Zone des modèles qui notent les jours |

@@ -175,3 +175,14 @@ def test_in_bbox_keeps_the_positions_inside_and_drops_null_ones():
     table = pa.table({"latitude": [55.0, 60.0, None, 53.5], "longitude": [12.0, 12.0, 12.0, 3.0]})
     mask = weather.in_bbox(table, (3.0, 53.5, 17.0, 59.0))
     assert mask.to_pylist() == [True, False, False, True]
+
+
+@pytest.mark.parametrize("api_url", ["", None])
+def test_served_by_keeps_the_public_api_without_url(api_url):
+    assert weather.served_by(weather.MARINE, api_url) is weather.MARINE
+
+
+def test_served_by_moves_the_source_to_another_server_with_the_same_path():
+    source = weather.served_by(weather.ERA5, "http://open-meteo:8080/")
+    assert source.url == "http://open-meteo:8080/v1/archive"
+    assert source.params == weather.ERA5.params and source.variables == weather.ERA5.variables

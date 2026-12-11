@@ -335,7 +335,9 @@ def _weather(ctx: Context, day: date) -> dict[str, Any]:
     bbox = settings.weather_bbox
     cells = weather.cells_of(keys if bbox is None else keys.filter(weather.in_bbox(keys, bbox)))
     caches = {
-        name: _refresh_cache(ctx, weather.SOURCES[name], cells, day)
+        name: _refresh_cache(
+            ctx, weather.served_by(weather.SOURCES[name], settings.weather_api_url), cells, day
+        )
         for name in settings.weather_sources
     }
     joined = weather.join_weather(keys, caches)

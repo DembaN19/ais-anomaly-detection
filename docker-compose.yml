@@ -2,6 +2,11 @@
 # Postgres sessions and dbt daily buckets are unaffected.
 x-timezone: &timezone ${AIS_TIMEZONE:-Europe/Paris}
 
+# Self-hosted Open-Meteo (DMA weather): same image for the server and its synchronisation.
+x-open-meteo: &open-meteo
+  image: ghcr.io/open-meteo/open-meteo@sha256:bf94e8b39761b59a91bd04bb926b3834cad00eaf71f1aa64b2fd17fbe987846a
+  volumes: ["open_meteo_data:/app/data"]
+
 x-airflow-common: &airflow-common
   image: ais-airflow:local
   build: {context: ., dockerfile: docker/airflow/Dockerfile}
@@ -31,6 +36,8 @@ x-airflow-common: &airflow-common
     AWS_REGION: us-east-1
     # Gold ML trainings are logged and registered there (artifacts uploaded through the server).
     MLFLOW_TRACKING_URI: http://mlflow:5000
+    # DMA weather asked to the self-hosted Open-Meteo (no quota); empty = public API.
+    DMA_WEATHER_API_URL: ${DMA_WEATHER_API_URL-http://open-meteo:8080}
   volumes:
     - ./airflow/dags:/opt/airflow/dags:ro
     - .:/opt/ais
@@ -275,6 +282,29 @@ services:
     ports: ["5000:5000"]
     volumes: ["mlflow_data:/mlflow"]
 
+  # Open-Meteo server for the DMA weather enrichment: answers /v1/archive and /v1/marine like the
+  # public API, from the files synchronised by open-meteo-sync, with no request quota.
+  open-meteo:
+    <<: *open-meteo
+    restart: unless-stopped
+    environment:
+      TZ: *timezone
+
+  # Synchronises ERA5, MeteoFrance waves and currents over the Danish waters (~1 GB) from the
+  # Open-Meteo open-data bucket, then checks for new files every 6 h (docs/runbooks/gold-ml-dma.md).
+  open-meteo-sync:
+    <<: *open-meteo
+    restart: unless-stopped
+    entrypoint: ["bash", "/sync.sh"]
+    environment:
+      TZ: *timezone
+      OPEN_METEO_BBOX: ${OPEN_METEO_BBOX:-52,1.5,60.5,18.5}
+      OPEN_METEO_PAST_DAYS: ${OPEN_METEO_PAST_DAYS:-760}
+      OPEN_METEO_REPEAT_MINUTES: ${OPEN_METEO_REPEAT_MINUTES:-360}
+    volumes:
+      - open_meteo_data:/app/data
+      - ./docker/open-meteo/sync.sh:/sync.sh:ro
+
   prometheus:
     restart: unless-stopped
     image: prom/prometheus:v3.5.0
@@ -302,3 +332,4 @@ volumes:
   airflow_db_data:
   grafana_data:
   mlflow_data:
+  open_meteo_data:
