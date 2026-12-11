@@ -1,4 +1,4 @@
-"""Event layer: AIS gaps, STS candidates and identity events, detected from one day of data.
+"""Event layer: AIS gaps and identity events of one day (STS candidates: see ``sts``).
 
 These are behavioural *indicators* with their parameters and limits, never conclusions: a gap
 may be a coverage hole, proximity of two slow vessels is not a cargo transfer (ports and
@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import math
 from datetime import date
 
 import pyarrow as pa
@@ -19,14 +18,11 @@ import pyarrow.compute as pc
 
 from services.dma_pipeline.src.ais_dma import silver
 from services.dma_pipeline.src.ais_dma.gold import (
-    EARTH_RADIUS_M,
-    haversine_m,
     mmsi_ranges,
     rows_in_mmsi_range,
 )
 
 DETECTOR_VERSION = "2"
-STATIONARY_STATUSES = ("Moored", "At anchor")
 SOURCE = "dma_ais"
 IDENTITY_FIELDS = ("name", "callsign", "imo", "ship_type")
 _UTC = pa.timestamp("us", tz="UTC")
@@ -51,27 +47,6 @@ DARK_SCHEMA = pa.schema(
         ("distance_m", pa.float64()),
         ("implied_speed_kn", pa.float64()),
         ("spans_day_boundary", pa.bool_()),
-        *_PROVENANCE,
-    ]
-)
-STS_SCHEMA = pa.schema(
-    [
-        ("event_id", pa.string()),
-        ("mmsi_a", pa.int64()),
-        ("mmsi_b", pa.int64()),
-        ("start_ts", _UTC),
-        ("end_ts", _UTC),
-        ("duration_s", pa.int64()),
-        ("n_bins", pa.int64()),
-        ("min_distance_m", pa.float64()),
-        ("mean_distance_m", pa.float64()),
-        ("mean_latitude", pa.float64()),
-        ("mean_longitude", pa.float64()),
-        ("max_sog_kn", pa.float64()),
-        ("stationary_share", pa.float64()),
-        ("in_port_area", pa.bool_()),
-        ("excluded", pa.bool_()),
-        ("exclusion_reason", pa.string()),
         *_PROVENANCE,
     ]
 )
@@ -105,10 +80,12 @@ def _event_id(*parts: object) -> str:
     return hashlib.sha1("|".join(str(p) for p in parts).encode()).hexdigest()[:20]  # noqa: S324
 
 
-def _provenance(detector: str, parameters: dict, n: int) -> dict[str, pa.Array]:
+def _provenance(
+    detector: str, parameters: dict, n: int, version: str = DETECTOR_VERSION
+) -> dict[str, pa.Array]:
     return {
         "detector": pa.repeat(detector, n),
-        "detector_version": pa.repeat(DETECTOR_VERSION, n),
+        "detector_version": pa.repeat(version, n),
         "parameters": pa.repeat(json.dumps(parameters, sort_keys=True), n),
         "source": pa.repeat(SOURCE, n),
     }
@@ -159,209 +136,6 @@ def dark_events(features: pa.Table, gap_threshold_s: int) -> pa.Table:
     return pa.Table.from_arrays(arrays, schema=DARK_SCHEMA).sort_by("gap_start_ts")
 
 
-def _last_of_group(table: pa.Table, keys: list[str]) -> pa.Table:
-    """Keep the last row of each run of equal ``keys`` (the table must be sorted on them)."""
-    n = table.num_rows
-    if n < 2:
-        return table
-    differs = None
-    for key in keys:
-        values = table[key].combine_chunks()
-        change = pc.not_equal(values.slice(1), values.slice(0, n - 1))
-        differs = change if differs is None else pc.or_(differs, change)
-    return table.filter(pa.concat_arrays([differs, pa.array([True])]))
-
-
-def _grid_steps(lat_max: float, max_distance_m: float) -> tuple[float, float]:
-    """Cell sides, in degrees, such that two positions within the distance are in adjacent cells.
-
-    A degree of latitude has the same length everywhere, so only the longitude side depends on
-    the northernmost position. Sizing both sides on it let one aberrant position near the pole
-    blow up every cell, and the per-cell self-join with it (2025-05-08: past the worker memory).
-
-    Args:
-        lat_max: Largest absolute latitude among the positions, in degrees (below 90).
-        max_distance_m: Largest distance counted as close.
-
-    Returns:
-        The latitude side and the longitude side of a cell.
-    """
-    lat_step = math.degrees(max_distance_m / EARTH_RADIUS_M)
-    return lat_step, lat_step / math.cos(math.radians(lat_max))
-
-
-def sts_candidates(
-    features: pa.Table,
-    *,
-    bin_s: int = 600,
-    max_distance_m: float = 500.0,
-    max_sog_kn: float = 3.0,
-    min_duration_s: int = 3600,
-    max_missing_bins: int = 1,
-) -> pa.Table:
-    """Pairs of slow vessels staying close together for a sustained period.
-
-    Each vessel is reduced to its last message of every time bin; two vessels are close in a
-    bin when both are slow and within ``max_distance_m``. A run of consecutive close bins (up
-    to ``max_missing_bins`` missing in a row) lasting at least ``min_duration_s`` is a
-    candidate. A candidate is a *potential* event: it does not prove a transfer, and it also
-    matches vessels at anchor, in port or in a queue. A pair spanning midnight is split in two.
-
-    Args:
-        features: Gold features of the day.
-        bin_s: Time resolution in seconds.
-        max_distance_m: Largest distance counted as close.
-        max_sog_kn: Largest speed over ground counted as slow.
-        min_duration_s: Shortest sustained proximity reported.
-        max_missing_bins: Consecutive bins without a close observation tolerated in a run.
-
-    Returns:
-        One row per candidate, with STS_SCHEMA.
-    """
-    params = {
-        "bin_s": bin_s,
-        "max_distance_m": max_distance_m,
-        "max_sog_kn": max_sog_kn,
-        "min_duration_s": min_duration_s,
-        "max_missing_bins": max_missing_bins,
-    }
-    usable = pc.and_(
-        pc.fill_null(pc.less_equal(features["sog"], max_sog_kn), False),
-        pc.and_(pc.is_valid(features["latitude"]), pc.is_valid(features["longitude"])),
-    )
-    # Only the columns the detector reads: the filter copies them, on half of the day's rows
-    slow = features.select(["mmsi", "ts_utc", "latitude", "longitude", "sog"]).filter(usable)
-    if slow.num_rows < 2:
-        return STS_SCHEMA.empty_table()
-
-    bins = pc.divide(pc.cast(slow["ts_utc"], pa.int64()), bin_s * 1_000_000)
-    table = pa.table(
-        {
-            "mmsi": slow["mmsi"],
-            "bin": bins,
-            "ts": slow["ts_utc"],
-            "lat": slow["latitude"],
-            "lon": slow["longitude"],
-            "sog": slow["sog"],
-        }
-    ).sort_by([("mmsi", "ascending"), ("bin", "ascending"), ("ts", "ascending")])
-    table = _last_of_group(table, ["mmsi", "bin"])
-
-    lat_max = min(80.0, pc.max(pc.abs(table["lat"])).as_py())
-    lat_step, lon_step = _grid_steps(lat_max, max_distance_m)
-    cx = pc.cast(pc.floor(pc.divide(table["lon"], lon_step)), pa.int64())
-    cy = pc.cast(pc.floor(pc.divide(table["lat"], lat_step)), pa.int64())
-    table = table.append_column("cx", cx).append_column("cy", cy)
-
-    pieces = []
-    for dx, dy in ((0, 0), (1, -1), (1, 0), (1, 1), (0, 1)):  # half neighbourhood: each pair once
-        right = pa.table(
-            {
-                "bin": table["bin"],
-                "cx": pc.subtract(table["cx"], dx),
-                "cy": pc.subtract(table["cy"], dy),
-                "b_mmsi": table["mmsi"],
-                "b_lat": table["lat"],
-                "b_lon": table["lon"],
-                "b_sog": table["sog"],
-            }
-        )
-        joined = table.join(right, keys=["bin", "cx", "cy"], join_type="inner")
-        order = pc.less(joined["mmsi"], joined["b_mmsi"]) if (dx, dy) == (0, 0) else None
-        keep = order if order is not None else pc.not_equal(joined["mmsi"], joined["b_mmsi"])
-        pieces.append(joined.filter(keep))
-    pairs = pa.concat_tables(pieces)
-    if pairs.num_rows == 0:
-        return STS_SCHEMA.empty_table()
-    distance = haversine_m(pairs["lat"], pairs["lon"], pairs["b_lat"], pairs["b_lon"])
-    pairs = pairs.append_column("distance", distance).filter(
-        pc.less_equal(distance, max_distance_m)
-    )
-    if pairs.num_rows == 0:
-        return STS_SCHEMA.empty_table()
-    pairs = pa.table(
-        {
-            "a": pc.min_element_wise(pairs["mmsi"], pairs["b_mmsi"]),
-            "b": pc.max_element_wise(pairs["mmsi"], pairs["b_mmsi"]),
-            "bin": pairs["bin"],
-            "distance": pairs["distance"],
-            # Midpoint of the two vessels: which one is on the left of the join depends on
-            # the grid, so the position of either alone would move with the cell size
-            "lat": pc.divide(pc.add(pairs["lat"], pairs["b_lat"]), 2.0),
-            "lon": pc.divide(pc.add(pairs["lon"], pairs["b_lon"]), 2.0),
-            "sog": pc.max_element_wise(pairs["sog"], pairs["b_sog"]),
-        }
-    ).sort_by([("a", "ascending"), ("b", "ascending"), ("bin", "ascending")])
-
-    n = pairs.num_rows
-    a, b, bin_col = (pairs[k].combine_chunks() for k in ("a", "b", "bin"))
-    new_pair = pc.or_(
-        pc.not_equal(a.slice(1), a.slice(0, n - 1)), pc.not_equal(b.slice(1), b.slice(0, n - 1))
-    )
-    far = pc.greater(pc.subtract(bin_col.slice(1), bin_col.slice(0, n - 1)), max_missing_bins + 1)
-    boundary = pa.concat_arrays([pa.array([True]), pc.or_(new_pair, far)])
-    run = pc.cumulative_sum(pc.cast(boundary, pa.int64()))
-    runs = (
-        pairs.append_column("run", run)
-        .group_by("run")
-        .aggregate(
-            [
-                ("a", "min"),
-                ("b", "min"),
-                ("bin", "min"),
-                ("bin", "max"),
-                ("bin", "count"),
-                ("distance", "min"),
-                ("distance", "mean"),
-                ("lat", "mean"),
-                ("lon", "mean"),
-                ("sog", "max"),
-            ]
-        )
-    )
-    span = pc.multiply(pc.add(pc.subtract(runs["bin_max"], runs["bin_min"]), 1), bin_s)
-    runs = runs.append_column("duration", span)
-    runs = runs.filter(
-        pc.and_(pc.greater_equal(span, min_duration_s), pc.greater(runs["bin_count"], 1))
-    )
-    m = runs.num_rows
-    if m == 0:
-        return STS_SCHEMA.empty_table()
-    start_us = pc.multiply(runs["bin_min"], bin_s * 1_000_000)
-    end_us = pc.multiply(pc.add(runs["bin_max"], 1), bin_s * 1_000_000)
-    start_ts, end_ts = pc.cast(start_us, _UTC), pc.cast(end_us, _UTC)
-    ids = [
-        _event_id("sts", x, y, s.isoformat())
-        for x, y, s in zip(
-            runs["a_min"].to_pylist(),
-            runs["b_min"].to_pylist(),
-            start_ts.to_pylist(),
-            strict=True,
-        )
-    ]
-    columns = {
-        "event_id": pa.array(ids, pa.string()),
-        "mmsi_a": runs["a_min"],
-        "mmsi_b": runs["b_min"],
-        "start_ts": start_ts,
-        "end_ts": end_ts,
-        "duration_s": runs["duration"],
-        "n_bins": runs["bin_count"],
-        "min_distance_m": runs["distance_min"],
-        "mean_distance_m": runs["distance_mean"],
-        "mean_latitude": runs["lat_mean"],
-        "mean_longitude": runs["lon_mean"],
-        "max_sog_kn": runs["sog_max"],
-        "stationary_share": pa.nulls(m, pa.float64()),
-        "in_port_area": pa.nulls(m, pa.bool_()),
-        "excluded": pa.repeat(False, m),
-        "exclusion_reason": pa.nulls(m, pa.string()),
-        **_provenance("sts_candidate", params, m),
-    }
-    arrays = [pc.cast(columns[f.name], f.type) for f in STS_SCHEMA]
-    return pa.Table.from_arrays(arrays, schema=STS_SCHEMA).sort_by("start_ts")
-
-
 def port_cells(features: pa.Table, cell_deg: float, min_vessels: int) -> set[tuple[int, int]]:
     """Grid cells where at least ``min_vessels`` distinct vessels declared "Moored" that day.
 
@@ -392,74 +166,6 @@ def port_cells(features: pa.Table, cell_deg: float, min_vessels: int) -> set[tup
     )
     busy = cells.filter(pc.greater_equal(cells["mmsi_count_distinct"], min_vessels))
     return set(zip(busy["i"].to_pylist(), busy["j"].to_pylist(), strict=True))
-
-
-def _stationary_bins(features: pa.Table, bin_s: int) -> set[tuple[int, int]]:
-    """(mmsi, bin) where the vessel declared itself moored or at anchor."""
-    flag = pc.is_in(features["nav_status"], value_set=pa.array(list(STATIONARY_STATUSES)))
-    rows = features.filter(pc.fill_null(flag, False))
-    bins = pc.divide(pc.cast(rows["ts_utc"], pa.int64()), bin_s * 1_000_000)
-    return set(zip(rows["mmsi"].to_pylist(), bins.to_pylist(), strict=True))
-
-
-def classify_sts(
-    candidates: pa.Table,
-    features: pa.Table,
-    *,
-    bin_s: int,
-    max_stationary_share: float,
-    ports: set[tuple[int, int]],
-    cell_deg: float,
-) -> pa.Table:
-    """Mark the candidates explained by a declared stop or a port area (kept, never deleted).
-
-    ``stationary_share`` is the share of the candidate's time bins in which either vessel
-    declared "Moored" or "At anchor"; ``in_port_area`` tells whether the mean position is in or
-    next to a port cell. A declared status can be false: both values are kept so a reviewer
-    can still look at an excluded candidate.
-
-    Args:
-        candidates: Output of ``sts_candidates``.
-        features: Gold rows of the day (mmsi, ts_utc, nav_status).
-        bin_s: Bin size used by the detector.
-        max_stationary_share: Share above which the candidate is excluded.
-        ports: Output of ``port_cells``.
-        cell_deg: Cell size of ``ports``.
-
-    Returns:
-        The candidates with ``stationary_share``, ``in_port_area``, ``excluded`` and
-        ``exclusion_reason`` filled.
-    """
-    if candidates.num_rows == 0:
-        return candidates
-    stationary = _stationary_bins(features, bin_s)
-    shares, in_port, excluded, reasons = [], [], [], []
-    for row in candidates.to_pylist():
-        first = int(row["start_ts"].timestamp()) // bin_s
-        last = int(row["end_ts"].timestamp()) // bin_s - 1
-        bins = range(first, last + 1)
-        hits = sum(
-            1 for b in bins if (row["mmsi_a"], b) in stationary or (row["mmsi_b"], b) in stationary
-        )
-        share = hits / len(bins) if len(bins) else 0.0
-        i = math.floor(row["mean_latitude"] / cell_deg)
-        j = math.floor(row["mean_longitude"] / cell_deg)
-        port = any((i + di, j + dj) in ports for di in (-1, 0, 1) for dj in (-1, 0, 1))
-        reason = None
-        if share > max_stationary_share:
-            reason = "declared_moored_or_at_anchor"
-        elif port:
-            reason = "port_area"
-        shares.append(share)
-        in_port.append(port)
-        excluded.append(reason is not None)
-        reasons.append(reason)
-    table = candidates
-    for name, values in (("stationary_share", shares), ("in_port_area", in_port),
-                         ("excluded", excluded), ("exclusion_reason", reasons)):  # fmt: skip
-        index = table.schema.get_field_index(name)
-        table = table.set_column(index, name, pa.array(values, table.schema.field(name).type))
-    return table
 
 
 def identity_day(

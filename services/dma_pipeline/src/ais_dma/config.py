@@ -14,6 +14,12 @@ from datetime import date
 
 DEFAULT_START = date(2025, 1, 1)
 DMA_BUCKET_URL = "http://aisdata.ais.dk.s3.eu-central-1.amazonaws.com"
+# Declared AIS types never taken as STS candidates: tugs, pilots, fishing, rescue, harbour and
+# offshore service, leisure. The type is declared, not checked against a registry.
+SERVICE_SHIP_TYPES = (
+    "Tug", "Towing", "Towing long/wide", "Pilot", "Port tender", "SAR", "Fishing", "Dredging",
+    "Diving", "Law enforcement", "Military", "Anti-pollution", "Medical", "Pleasure", "Sailing",
+)  # fmt: skip
 
 
 def _optional_date(value: str | None, default: date | None) -> date | None:
@@ -56,8 +62,19 @@ class DmaSettings:
         sts_max_distance_m: Largest distance between two vessels counted as close.
         sts_max_sog_kn: Largest speed over ground of both vessels counted as slow.
         sts_min_duration_s: Shortest sustained proximity reported as a candidate.
-        sts_max_stationary_share: Share of bins declared moored / at anchor above which a
-            candidate is excluded.
+        sts_max_sync_s: Largest time between the two real positions of a bin.
+        sts_max_heading_diff_deg: Largest deviation from parallel or antiparallel headings.
+        sts_min_aligned_share: Share of the bins with known headings that must be aligned.
+        sts_max_distance_std_m: Largest standard deviation of the distance over the event.
+        sts_max_bearing_std_deg: Largest circular standard deviation of the relative bearing.
+        sts_max_jump_share: Share of position jumps above which an MMSI is taken as shared.
+        sts_service_ship_types: Declared AIS ship types never counted as STS candidates.
+        sts_max_stationary_share: Share of bins declared "Moored" above which a candidate is
+            excluded (kept, score lowered).
+        sts_bunker_max_length_m: Longest small vessel of a bunkering (about 5 000 GT).
+        sts_bunker_max_duration_s: Longest bunkering.
+        sts_draught_change_m: Smallest draught change counted as evidence of a transfer.
+        sts_dark_window_s: Time around a candidate in which an AIS gap is counted as evidence.
         sts_port_cell_deg: Cell size of the port areas found from moored vessels.
         sts_port_min_moored: Distinct moored vessels that make a cell a port area.
         tmp_dir: Directory for the temporary download, None for the system default.
@@ -87,10 +104,21 @@ class DmaSettings:
     jump_speed_knots: float = 50.0
     vessel_mobile_types: tuple[str, ...] = ("Class A", "Class B")
     sts_bin_s: int = 600
-    sts_max_distance_m: float = 500.0
-    sts_max_sog_kn: float = 3.0
-    sts_min_duration_s: int = 3600
+    sts_max_distance_m: float = 300.0
+    sts_max_sog_kn: float = 2.0
+    sts_min_duration_s: int = 4 * 3600
+    sts_max_sync_s: int = 300
+    sts_max_heading_diff_deg: float = 20.0
+    sts_min_aligned_share: float = 0.8
+    sts_max_distance_std_m: float = 50.0
+    sts_max_bearing_std_deg: float = 20.0
+    sts_max_jump_share: float = 0.05
+    sts_service_ship_types: tuple[str, ...] = SERVICE_SHIP_TYPES
     sts_max_stationary_share: float = 0.5
+    sts_bunker_max_length_m: float = 100.0
+    sts_bunker_max_duration_s: int = 12 * 3600
+    sts_draught_change_m: float = 0.3
+    sts_dark_window_s: int = 6 * 3600
     sts_port_cell_deg: float = 0.01
     sts_port_min_moored: int = 3
     tmp_dir: str | None = None
@@ -133,9 +161,36 @@ class DmaSettings:
             sts_min_duration_s=int(
                 env("DMA_STS_MIN_DURATION_SECONDS", defaults.sts_min_duration_s)
             ),
+            sts_max_sync_s=int(env("DMA_STS_MAX_SYNC_SECONDS", defaults.sts_max_sync_s)),
+            sts_max_heading_diff_deg=float(
+                env("DMA_STS_MAX_HEADING_DIFF_DEG", defaults.sts_max_heading_diff_deg)
+            ),
+            sts_min_aligned_share=float(
+                env("DMA_STS_MIN_ALIGNED_SHARE", defaults.sts_min_aligned_share)
+            ),
+            sts_max_distance_std_m=float(
+                env("DMA_STS_MAX_DISTANCE_STD_M", defaults.sts_max_distance_std_m)
+            ),
+            sts_max_bearing_std_deg=float(
+                env("DMA_STS_MAX_BEARING_STD_DEG", defaults.sts_max_bearing_std_deg)
+            ),
+            sts_max_jump_share=float(env("DMA_STS_MAX_JUMP_SHARE", defaults.sts_max_jump_share)),
+            sts_service_ship_types=_names(
+                env("DMA_STS_SERVICE_SHIP_TYPES"), defaults.sts_service_ship_types
+            ),
             sts_max_stationary_share=float(
                 env("DMA_STS_MAX_STATIONARY_SHARE", defaults.sts_max_stationary_share)
             ),
+            sts_bunker_max_length_m=float(
+                env("DMA_STS_BUNKER_MAX_LENGTH_M", defaults.sts_bunker_max_length_m)
+            ),
+            sts_bunker_max_duration_s=int(
+                env("DMA_STS_BUNKER_MAX_DURATION_SECONDS", defaults.sts_bunker_max_duration_s)
+            ),
+            sts_draught_change_m=float(
+                env("DMA_STS_DRAUGHT_CHANGE_M", defaults.sts_draught_change_m)
+            ),
+            sts_dark_window_s=int(env("DMA_STS_DARK_WINDOW_SECONDS", defaults.sts_dark_window_s)),
             sts_port_cell_deg=float(env("DMA_STS_PORT_CELL_DEG", defaults.sts_port_cell_deg)),
             sts_port_min_moored=int(env("DMA_STS_PORT_MIN_MOORED", defaults.sts_port_min_moored)),
             tmp_dir=env("DMA_TMP_DIR") or None,
