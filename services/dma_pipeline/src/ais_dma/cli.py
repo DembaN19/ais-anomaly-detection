@@ -117,12 +117,13 @@ def _models_command(ctx: pipeline.Context, args: argparse.Namespace) -> int:
         return 0
     zone = load_zone(zone_id)
     if args.command == "evaluate-models":
-        report = training.evaluate_models(ctx, zone, args.folds, args.window, args.epochs)
-        summaries = {name: c["summary"] for name, c in report["candidates"].items()}
-        print(json.dumps({"summary": summaries, "choice": report["choice"]}, indent=2))
+        report = training.evaluate_models(ctx, zone, args.folds, args.window, args.windows_per_day)
+        best = {f: report["candidates"][n]["summary"] for f, n in report["best_per_family"].items()}
+        print(json.dumps({"best_per_family": best, "choice": report["choice"]}, indent=2))
         return 0
     if args.command == "train-iforest":
-        metadata = training.train_iforest(ctx, zone, args.version, args.weather_input)
+        grid = [args.params] if args.params else None
+        metadata = training.train_iforest(ctx, zone, args.version, args.weather_input, grid=grid)
     else:
         metadata = training.train_sequence(
             ctx,
@@ -132,6 +133,8 @@ def _models_command(ctx: pipeline.Context, args: argparse.Namespace) -> int:
             args.window,
             args.epochs,
             with_weather=args.weather_input,
+            hidden=args.hidden,
+            lr=args.lr,
         )
     print(json.dumps(metadata.metrics, indent=2, default=str))
     return 0
@@ -168,6 +171,13 @@ def main(argv: list[str] | None = None) -> int:
     train_if.add_argument("--version", required=True)
     train_if.add_argument("--zone", default=None, help="default: DMA_MODEL_ZONE")
     train_if.add_argument(
+        "--params",
+        type=json.loads,
+        default=None,
+        help='one configuration, e.g. \'{"n_estimators": 300, "max_samples": 512, '
+        '"max_features": 0.7}\' (default: the built-in grid)',
+    )
+    train_if.add_argument(
         "--weather-input",
         action="store_true",
         help="also give the weather as inputs (comparison only: it isolates storms)",
@@ -177,7 +187,9 @@ def main(argv: list[str] | None = None) -> int:
     train_seq.add_argument("--zone", default=None, help="default: DMA_MODEL_ZONE")
     train_seq.add_argument("--arch", choices=("lstm", "attention"), default="lstm")
     train_seq.add_argument("--window", type=int, default=24)
-    train_seq.add_argument("--epochs", type=int, default=5)
+    train_seq.add_argument("--epochs", type=int, default=10, help="maximum (early stopping)")
+    train_seq.add_argument("--hidden", type=int, default=32)
+    train_seq.add_argument("--lr", type=float, default=1e-3)
     train_seq.add_argument(
         "--weather-input",
         action="store_true",
@@ -185,12 +197,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     compare = sub.add_parser(
         "evaluate-models",
-        help="compare Isolation Forest, LSTM and attention (temporal CV, injected anomalies)",
+        help="tune and compare the models (temporal CV, injected anomalies, weather)",
     )
     compare.add_argument("--zone", default=None, help="default: DMA_MODEL_ZONE")
     compare.add_argument("--folds", type=int, default=4)
     compare.add_argument("--window", type=int, default=24)
-    compare.add_argument("--epochs", type=int, default=5)
+    compare.add_argument("--windows-per-day", type=int, default=200)
     models = sub.add_parser("models", help="list the stored model versions of a zone")
     models.add_argument("--zone", default=None)
     rescore = sub.add_parser("rescore", help="score days again with the pinned versions")

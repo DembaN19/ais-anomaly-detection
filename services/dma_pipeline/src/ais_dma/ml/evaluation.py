@@ -1,24 +1,30 @@
-"""Model selection without labels: temporal cross-validation on injected anomalies.
+"""Model selection without labels: tuning and comparison by temporal cross-validation.
 
-No vessel-hour is labelled, so no model can be scored on real anomalies. Candidates (the
-Isolation Forest, the LSTM and the attention autoencoders) are compared on the same windows by
-the three usual proxies of unsupervised anomaly detection:
+No vessel-hour is labelled, so no model can be scored on real anomalies. Four families are
+tuned, then compared, on the same windows by the usual proxies of unsupervised anomaly
+detection:
 
-1. **Injected anomalies**: known AIS anomalies are written into the last hour of held-out
-   windows (speed spike, position jump, AIS gap, abrupt manoeuvre, and a stop in the middle of a
-   passage, which is normal for an hour alone and only anomalous given the hours before). Each
-   model scores clean and injected windows: ROC AUC, average precision and the recall at a 1 %
-   false-alarm rate, per type and on average.
-2. **Temporal cross-validation** (expanding window): each fold trains on the days before a
-   block and evaluates on the block, never on the past; the mean and the spread over the folds
-   tell how much a difference between two models is worth.
-3. **Seed stability**: the last fold is fitted again with another seed; the rank correlation of
-   the scores and the overlap of the 1 % top alerts say whether the alerts depend on chance.
+- Isolation Forest (AIS of the hour), LSTM and attention autoencoders (AIS of the last 24 h),
+  and the multimodal LSTM (AIS + weather in input, AIS reconstructed). The first three are
+  crossed with the weather afterwards (``weather_context``).
+- **Injected anomalies**: known AIS anomalies are written into the last hour of held-out
+  windows (speed spike, position jump, AIS gap, abrupt manoeuvre, and a stop in the middle of a
+  passage, normal for an hour alone and only anomalous given the hours before). ROC AUC,
+  average precision (AP) and the recall at a 1 % false-alarm rate, per type and on average.
+- **Temporal cross-validation** (expanding window): each fold trains on the days before a
+  block and evaluates on the block, never on the past (random folds would put neighbouring
+  hours of a vessel on both sides).
+- **Weather**: at the 1 % alert threshold, alert rate in rough weather over the rate in calm
+  weather, raw and after the crossing (alerts explained by the weather set aside). Close to 1:
+  the model does not alert on storms.
+- **Seed stability**: rank correlation and top-1 % overlap between two seeds.
 
-Choice (``choose``): the stable candidates (Spearman >= ``MIN_STABILITY``) whose mean average
-precision is within one standard error of the best one; among them the simplest (Isolation
-Forest, then LSTM, then attention). The test period is never used here: it only reports the
-chosen model (``train-*`` commands).
+Tuning is a successive halving: every configuration of ``SEARCH_SPACE`` is tried on the last
+fold (the most data, the closest to production), the ``keep`` best of each family by AP go
+through every fold. Each family's best cross-validated configuration is then compared
+(``choose``): among the stable ones whose mean AP is within one standard error of the best, the
+simplest. The neural networks use Adam with gradient clipping and early stopping on the last
+10 % of the training days. The test period is never read: it only reports the chosen model.
 """
 
 from __future__ import annotations
@@ -30,7 +36,7 @@ from typing import Any
 
 import numpy as np
 
-from services.dma_pipeline.src.ais_dma.ml import features, iforest, sequence
+from services.dma_pipeline.src.ais_dma.ml import features, iforest, sequence, weather_context
 from services.dma_pipeline.src.ais_dma.ml.zones import Split, ZoneConfig
 
 logger = logging.getLogger(__name__)
@@ -41,23 +47,53 @@ INJECTED_SHARE = 0.1  # injected windows per clean window of an evaluation block
 FALSE_ALARM_RATE = 0.01
 MIN_STABILITY = 0.8
 MOVING_KNOTS = 8.0  # a window "under way" before a sudden stop
-SIMPLICITY = ("iforest", "lstm", "attention")
+EARLY_STOPPING_SHARE = 0.1  # last training days held out to stop the neural networks
+MAX_EPOCHS = 10
+FAMILIES = ("iforest", "lstm", "lstm_weather", "attention")  # simplest first
 
 
 @dataclass(frozen=True)
 class Candidate:
-    """A model configuration to compare."""
+    """A model configuration to compare.
 
-    name: str
-    kind: str  # "iforest", "lstm" or "attention"
+    Attributes:
+        family: One of ``FAMILIES`` (the simplicity order of the choice).
+        kind: "iforest", "lstm" or "attention".
+        with_weather: The weather features are inputs too (multimodal).
+        params: Hyperparameters of the configuration.
+    """
+
+    family: str
+    kind: str
+    with_weather: bool = False
     params: dict[str, Any] = field(default_factory=dict)
 
+    @property
+    def name(self) -> str:
+        """Family and hyperparameters, e.g. ``lstm[hidden=32,lr=0.001]``."""
+        values = ",".join(f"{k}={v}" for k, v in sorted(self.params.items()))
+        return f"{self.family}[{values}]"
 
-DEFAULT_CANDIDATES = (
-    Candidate("iforest", "iforest", {"n_estimators": 300, "max_samples": 512, "max_features": 0.7}),
-    Candidate("lstm", "lstm", {"hidden": 32, "epochs": 5}),
-    Candidate("attention", "attention", {"hidden": 32, "epochs": 5}),
-)
+    def inputs(self) -> list[str]:
+        """Features the candidate reads."""
+        return features.AIS_FEATURES + (features.WEATHER_FEATURES if self.with_weather else [])
+
+
+def _grid(family: str, kind: str, with_weather: bool, **axes: list[Any]) -> list[Candidate]:
+    """Every combination of the hyperparameter values of ``axes``."""
+    combos: list[dict[str, Any]] = [{}]
+    for key, options in axes.items():
+        combos = [{**combo, key: option} for combo in combos for option in options]
+    return [Candidate(family, kind, with_weather, combo) for combo in combos]
+
+
+SEARCH_SPACE: tuple[Candidate, ...] = (
+    *_grid("iforest", "iforest", False, n_estimators=[100, 300], max_samples=[256, 512, 1024],
+           max_features=[0.5, 0.7, 1.0]),
+    *_grid("lstm", "lstm", False, hidden=[16, 32, 64], lr=[1e-3, 3e-3]),
+    *_grid("lstm_weather", "lstm", True, hidden=[16, 32, 64], lr=[1e-3, 3e-3]),
+    *_grid("attention", "attention", False, hidden=[32, 64], lr=[3e-4, 1e-3]),
+)  # fmt: skip
 
 
 def folds(zone: ZoneConfig, n_folds: int = 4) -> list[tuple[Split, Split]]:
@@ -189,26 +225,34 @@ def stability(a: np.ndarray, b: np.ndarray) -> dict[str, float]:
 
 
 class _Scorer:
-    """A fitted candidate that scores windows (the forest scores their last hour)."""
+    """A fitted candidate that scores and explains windows (the forest reads the last hour)."""
 
     def __init__(self, candidate: Candidate, names: list[str]) -> None:
         """Unfitted scorer of a candidate for windows with the ``names`` features."""
         self.candidate = candidate
-        self.names = names
+        self.inputs = candidate.inputs()
+        self.index = [names.index(name) for name in self.inputs]
         self.model: Any = None
 
-    def fit(self, values: np.ndarray, masks: np.ndarray, seed: int) -> _Scorer:
-        """Fit on training windows (the forest on their last hour); returns itself."""
+    def _rows(self, values: np.ndarray) -> np.ndarray:
+        """Last hour of each window, the candidate's inputs only (the forest's rows)."""
+        return values[:, -1, :][:, self.index].astype(np.float64)
+
+    def fit(self, block: _Block, seed: int) -> _Scorer:
+        """Fit on the fold's training windows; returns itself."""
         params = self.candidate.params
         if self.candidate.kind == "iforest":
-            rows = values[:, -1, :]
+            rows = self._rows(block.train_values)
             capped = {**params, "max_samples": min(params["max_samples"], len(rows))}
             self.model = iforest.build_pipeline(capped, seed).fit(rows)
-        else:
-            self.model = sequence.fit(
-                values, masks, self.names, self.candidate.kind, hidden=params.get("hidden", 32),
-                epochs=params.get("epochs", 5), seed=seed, targets=features.AIS_FEATURES,
-            )  # fmt: skip
+            return self
+        fit, stop = block.early_stopping_split()
+        self.model = sequence.fit(
+            block.train_values[fit][:, :, self.index], block.train_masks[fit], self.inputs,
+            self.candidate.kind, hidden=params["hidden"], epochs=MAX_EPOCHS, seed=seed,
+            targets=features.AIS_FEATURES, lr=params["lr"],
+            early_stopping=(block.train_values[stop][:, :, self.index], block.train_masks[stop]),
+        )  # fmt: skip
         return self
 
     def score(self, values: np.ndarray, masks: np.ndarray) -> np.ndarray:
@@ -216,8 +260,47 @@ class _Scorer:
         if len(values) == 0:
             return np.zeros(0)
         if self.candidate.kind == "iforest":
-            return iforest.anomaly_score(self.model, values[:, -1, :])
-        return self.model.score(values, masks)
+            return iforest.anomaly_score(self.model, self._rows(values))
+        return self.model.score(values[:, :, self.index], masks)
+
+    def explain(self, values: np.ndarray, masks: np.ndarray) -> list[str]:
+        """Explanation of each window, strongest feature first (SHAP or reconstruction)."""
+        if len(values) == 0:
+            return []
+        if self.candidate.kind == "iforest":
+            return iforest.explain(self.model, self._rows(values), self.inputs)
+        return self.model.explain(values[:, :, self.index], masks)
+
+
+@dataclass
+class _Block:
+    """Windows of one fold: training, clean evaluation, injected copies, rough weather."""
+
+    train_values: np.ndarray
+    train_masks: np.ndarray
+    train_days: np.ndarray
+    values: np.ndarray
+    masks: np.ndarray
+    injected: dict[str, tuple[np.ndarray, np.ndarray]] = field(default_factory=dict)
+    rough: np.ndarray | None = None
+
+    def early_stopping_split(self) -> tuple[np.ndarray, np.ndarray]:
+        """Training windows to fit on, and those of the last training days to stop on."""
+        return early_stopping_split(self.train_days)
+
+
+def early_stopping_split(days: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Windows of the first 90 % of the training days, and of the last 10 % (to stop on).
+
+    Args:
+        days: Day (ordinal) each training window ends on.
+
+    Returns:
+        Two boolean masks: fit, stop (later days than every fit day).
+    """
+    unique = np.unique(days)
+    cut = unique[max(1, int(len(unique) * (1 - EARLY_STOPPING_SHARE))) - 1]
+    return days <= cut, days > cut
 
 
 def _period(days: np.ndarray, split: Split) -> np.ndarray:
@@ -225,70 +308,47 @@ def _period(days: np.ndarray, split: Split) -> np.ndarray:
     return (days >= split.start.toordinal()) & (days <= split.end.toordinal())
 
 
-def evaluate(
-    values: np.ndarray,
-    masks: np.ndarray,
-    days: np.ndarray,
-    names: list[str],
-    zone: ZoneConfig,
-    candidates: tuple[Candidate, ...] = DEFAULT_CANDIDATES,
-    n_folds: int = 4,
-    seed: int = 0,
-) -> dict[str, Any]:
-    """Cross-validate every candidate on the same folds and the same injected anomalies.
+def _make_block(
+    values: np.ndarray, masks: np.ndarray, days: np.ndarray, names: list[str],
+    train_split: Split, eval_split: Split, seed: int,
+) -> _Block | None:  # fmt: skip
+    """Windows of a fold, with their injected anomalies and the rough weather of each.
 
     Args:
-        values: Windows of the train and validation periods (n, window, f), raw values.
-        masks: Present hours (n, window).
+        values: All windows (n, window, f).
+        masks: Present hours.
         days: Day (ordinal) each window ends on.
-        names: Feature order (AIS features).
-        zone: Zone configuration (periods).
-        candidates: Configurations to compare.
-        n_folds: Number of temporal folds.
-        seed: Seed of the models and of the injected windows.
+        names: Feature order of the windows.
+        train_split: Training days of the fold.
+        eval_split: Evaluation block of the fold.
+        seed: Seed of the injected windows (the same for every candidate).
 
     Returns:
-        Per candidate: per fold and averaged detection, stability, the error drift; plus the
-        choice (``choose``).
+        The block, or None when a side of the fold has no window.
     """
-    rng = np.random.default_rng(seed)
-    report: dict[str, Any] = {
-        "folds": [],
-        "candidates": {c.name: {"folds": []} for c in candidates},
-    }
-    plan = folds(zone, n_folds)
-    for k, (train_split, eval_split) in enumerate(plan):
-        train, held = _period(days, train_split), _period(days, eval_split)
-        if not train.any() or not held.any():
-            continue
-        block = _Block(values[train], masks[train], values[held], masks[held])
-        block.injected = _injected(block, names, rng)
-        report["folds"].append({
-            "train": [str(train_split.start), str(train_split.end)],
-            "evaluation": [str(eval_split.start), str(eval_split.end)],
-            "windows": {"train": int(train.sum()), "evaluation": int(held.sum())},
-        })  # fmt: skip
-        for candidate in candidates:
-            logger.info("fold %d/%d: %s", k + 1, len(plan), candidate.name)
-            fold = _fold(candidate, names, block, seed, with_stability=k == len(plan) - 1)
-            report["candidates"][candidate.name]["folds"].append(fold)
-    for candidate in candidates:
-        entry = report["candidates"][candidate.name]
-        entry.update(kind=candidate.kind, params=candidate.params)
-        entry["summary"] = _summary(entry["folds"])
-    report["choice"] = choose(report["candidates"])
-    return report
+    train, held = _period(days, train_split), _period(days, eval_split)
+    if not train.any() or not held.any():
+        return None
+    block = _Block(values[train], masks[train], days[train], values[held], masks[held])
+    block.injected = _injected(
+        block, names, np.random.default_rng([seed, eval_split.start.toordinal()])
+    )
+    block.rough = _rough(block, names)
+    return block
 
 
-@dataclass
-class _Block:
-    """Windows of one fold: training, clean evaluation, and the injected copies per type."""
-
-    train_values: np.ndarray
-    train_masks: np.ndarray
-    values: np.ndarray
-    masks: np.ndarray
-    injected: dict[str, tuple[np.ndarray, np.ndarray]] = field(default_factory=dict)
+def _rough(block: _Block, names: list[str]) -> np.ndarray | None:
+    """Rough weather of the last hour of each evaluation window (training-fold thresholds)."""
+    if not all(name in names for name in weather_context.SEVERITY_FEATURES):
+        return None
+    index = [names.index(name) for name in weather_context.SEVERITY_FEATURES]
+    limits = weather_context.thresholds(block.train_values[:, -1, :][:, index].astype(np.float64))
+    last = block.values[:, -1, :]
+    rough = np.zeros(len(last), dtype=bool)
+    for name, limit in limits.items():
+        column = np.nan_to_num(last[:, names.index(name)].astype(np.float64), nan=-np.inf)
+        rough |= column >= limit
+    return rough
 
 
 def _injected(
@@ -316,48 +376,177 @@ def _injected(
     return result
 
 
-def _fold(
-    candidate: Candidate, names: list[str], block: _Block, seed: int, with_stability: bool
-) -> dict[str, Any]:
-    """Fit a candidate on a fold and measure how it detects the injected anomalies.
+def weather_alerts(
+    clean: np.ndarray, rough: np.ndarray, explanations: list[str], alerts: np.ndarray
+) -> dict[str, float]:
+    """Alerts in rough versus calm weather at the 1 % threshold, before and after the crossing.
+
+    Args:
+        clean: Scores of the clean evaluation windows.
+        rough: Rough weather of each of them.
+        explanations: Explanation of each alert (in the order of ``np.flatnonzero(alerts)``).
+        alerts: Alert of each window.
+
+    Returns:
+        Alert rates in rough and calm weather, their ratio, the share of alerts the weather
+        explains, and the ratio once those are set aside.
+    """
+    explained = np.zeros(len(clean), dtype=bool)
+    flags = weather_context.explained(np.ones(len(explanations), bool), explanations,
+                                      rough[alerts])  # fmt: skip
+    explained[np.flatnonzero(alerts)] = np.array(flags, dtype=bool)
+    calm_rate = float(np.mean(alerts[~rough])) if (~rough).any() else 0.0
+    rough_rate = float(np.mean(alerts[rough])) if rough.any() else 0.0
+    kept_rough = float(np.mean((alerts & ~explained)[rough])) if rough.any() else 0.0
+    return {
+        "rough_alert_rate": rough_rate,
+        "calm_alert_rate": calm_rate,
+        "rough_calm_ratio": rough_rate / calm_rate if calm_rate else None,
+        "weather_explained_share": float(explained.sum() / max(1, alerts.sum())),
+        "rough_calm_ratio_after_crossing": kept_rough / calm_rate if calm_rate else None,
+    }
+
+
+def _fold(candidate: Candidate, names: list[str], block: _Block, seed: int) -> dict[str, Any]:
+    """Fit a candidate on a fold and measure detection and the weather behaviour.
 
     Args:
         candidate: Configuration.
         names: Feature order.
         block: Windows of the fold.
         seed: Model seed.
-        with_stability: Also fit it with ``seed + 1`` and compare the scores.
 
     Returns:
-        Detection per type and on average, mean scores (train sample, evaluation), and the
-        stability when asked.
+        Detection per type and on average, the weather measures, and the scores of the clean
+        windows (``_clean``, removed before the report).
     """
-    scorer = _Scorer(candidate, names).fit(block.train_values, block.train_masks, seed)
+    scorer = _Scorer(candidate, names).fit(block, seed)
     clean = scorer.score(block.values, block.masks)
     per_type = {
         kind: detection(clean, scorer.score(v, m)) for kind, (v, m) in block.injected.items()
     }
-    fold: dict[str, Any] = {"types": per_type}
+    fold: dict[str, Any] = {"types": per_type, "_clean": clean}
     for metric in ("roc_auc", "average_precision", "recall_at_1pct"):
         fold[metric] = float(np.mean([t[metric] for t in per_type.values()]))
-    sample = slice(0, 5000)
-    fold["train_score_mean"] = float(
-        np.mean(scorer.score(block.train_values[sample], block.train_masks[sample]))
-    )
-    fold["evaluation_score_mean"] = float(np.mean(clean))
-    if with_stability:
-        other = _Scorer(candidate, names).fit(block.train_values, block.train_masks, seed + 1)
-        fold["stability"] = stability(clean, other.score(block.values, block.masks))
+    if candidate.kind != "iforest":
+        fold["epochs_run"] = scorer.model.epochs_run
+    if block.rough is not None:
+        alerts = clean >= np.quantile(clean, 1 - FALSE_ALARM_RATE)
+        texts = scorer.explain(block.values[alerts], block.masks[alerts])
+        fold["weather"] = weather_alerts(clean, block.rough, texts, alerts)
     return fold
 
 
+def evaluate(
+    values: np.ndarray,
+    masks: np.ndarray,
+    days: np.ndarray,
+    names: list[str],
+    zone: ZoneConfig,
+    search: tuple[Candidate, ...] = SEARCH_SPACE,
+    n_folds: int = 4,
+    seed: int = 0,
+    keep: int = 2,
+) -> dict[str, Any]:
+    """Tune each family by successive halving, cross-validate the finalists, choose.
+
+    Args:
+        values: Windows of the train and validation periods (n, window, f), raw values.
+        masks: Present hours (n, window).
+        days: Day (ordinal) each window ends on.
+        names: Feature order of the windows (AIS, then weather).
+        zone: Zone configuration (periods).
+        search: Configurations to try.
+        n_folds: Number of temporal folds.
+        seed: Seed of the models and of the injected windows.
+        keep: Configurations of each family kept after the screening on the last fold.
+
+    Returns:
+        The screening (AP of every configuration on the last fold), the cross-validated
+        finalists, each family's best, and the choice.
+    """
+    plan = folds(zone, n_folds)
+    last = _make_block(values, masks, days, names, *plan[-1], seed)
+    if last is None:
+        raise ValueError(f"{zone.zone_id}: no window in the last fold")
+    screening = {}
+    for candidate in search:
+        logger.info("screening %s", candidate.name)
+        screening[candidate.name] = (candidate, _fold(candidate, names, last, seed))
+    finalists = _finalists(screening, keep)
+    logger.info("finalists: %s", ", ".join(c.name for c in finalists))
+    results = {c.name: {"folds": {}} for c in finalists}
+    for c in finalists:
+        logger.info("stability (seed %d): %s", seed + 1, c.name)
+        fold = screening[c.name][1]
+        other = _Scorer(c, names).fit(last, seed + 1)
+        fold["stability"] = stability(fold["_clean"], other.score(last.values, last.masks))
+        results[c.name]["folds"][len(plan) - 1] = fold
+    del last
+    for k, split in enumerate(plan[:-1]):
+        block = _make_block(values, masks, days, names, *split, seed)
+        if block is None:
+            continue
+        for c in finalists:
+            logger.info("fold %d/%d: %s", k + 1, len(plan), c.name)
+            results[c.name]["folds"][k] = _fold(c, names, block, seed)
+    return _report(plan, screening, finalists, results)
+
+
+def _finalists(screening: dict[str, tuple[Candidate, dict]], keep: int) -> list[Candidate]:
+    """The ``keep`` best configurations of each family by AP on the screening fold."""
+    chosen = []
+    for family in FAMILIES:
+        ranked = sorted(
+            (c for c, _ in screening.values() if c.family == family),
+            key=lambda c: -screening[c.name][1]["average_precision"],
+        )
+        chosen.extend(ranked[:keep])
+    return chosen
+
+
+def _report(
+    plan: list[tuple[Split, Split]],
+    screening: dict[str, tuple[Candidate, dict]],
+    finalists: list[Candidate],
+    results: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    """JSON report: folds, screening, finalists with their summaries, best per family, choice."""
+    for c in finalists:
+        entry = results[c.name]
+        ordered = [entry["folds"][k] for k in sorted(entry["folds"])]
+        for fold in ordered:
+            fold.pop("_clean", None)
+        entry.update(family=c.family, kind=c.kind, with_weather=c.with_weather, params=c.params,
+                     simplicity=FAMILIES.index(c.family), folds=ordered,
+                     summary=_summary(ordered))  # fmt: skip
+    best = {}
+    for family in FAMILIES:
+        members = [n for n in results if results[n]["family"] == family]
+        if members:
+            best[family] = max(
+                members, key=lambda n: results[n]["summary"]["average_precision"]["mean"]
+            )
+    return {
+        "folds": [{"train": [str(t.start), str(t.end)], "evaluation": [str(e.start), str(e.end)]}
+                  for t, e in plan],
+        "screening": {name: fold["average_precision"] for name, (_, fold) in screening.items()},
+        "candidates": results,
+        "best_per_family": best,
+        "choice": choose({best[f]: results[best[f]] for f in best}),
+    }  # fmt: skip
+
+
 def _summary(fold_results: list[dict[str, Any]]) -> dict[str, Any]:
-    """Mean and standard error over the folds, per metric and per anomaly type."""
+    """Mean and standard error over the folds, per metric, per anomaly type, for the weather."""
     if not fold_results:
         return {}
 
-    def stats(series: list[float]) -> dict[str, float]:
-        array = np.asarray(series, dtype=np.float64)
+    def stats(series: list[float | None]) -> dict[str, float] | None:
+        kept = [v for v in series if v is not None]
+        if not kept:
+            return None
+        array = np.asarray(kept, dtype=np.float64)
         sem = float(array.std(ddof=1) / np.sqrt(len(array))) if len(array) > 1 else 0.0
         return {"mean": float(array.mean()), "sem": sem}
 
@@ -369,6 +558,9 @@ def _summary(fold_results: list[dict[str, Any]]) -> dict[str, Any]:
         kind: stats([f["types"][kind]["average_precision"] for f in fold_results])
         for kind in fold_results[0]["types"]
     }
+    weather = [f["weather"] for f in fold_results if "weather" in f]
+    if weather:
+        summary["weather"] = {key: stats([w[key] for w in weather]) for key in weather[0]}
     stable = [f["stability"] for f in fold_results if "stability" in f]
     summary["stability"] = stable[-1] if stable else None
     return summary
@@ -378,7 +570,8 @@ def choose(candidates: dict[str, dict[str, Any]]) -> dict[str, Any]:
     """The simplest stable candidate within one standard error of the best average precision.
 
     Args:
-        candidates: ``evaluate`` results per candidate name (``summary``, ``kind``).
+        candidates: Cross-validated results per name (``summary``, ``simplicity``: lower is
+            simpler).
 
     Returns:
         The chosen name, the reason, and the candidates set aside as unstable.
@@ -395,7 +588,7 @@ def choose(candidates: dict[str, dict[str, Any]]) -> dict[str, Any]:
     best = eligible[best_name]["summary"]["average_precision"]
     floor = best["mean"] - best["sem"]
     close = [n for n, c in eligible.items() if c["summary"]["average_precision"]["mean"] >= floor]
-    chosen = min(close, key=lambda n: (SIMPLICITY.index(eligible[n]["kind"]), n))
+    chosen = min(close, key=lambda n: (eligible[n]["simplicity"], n))
     return {
         "chosen": chosen,
         "best": best_name,

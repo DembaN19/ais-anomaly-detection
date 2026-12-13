@@ -138,6 +138,20 @@ def test_sequence_model_learns_the_ais_behaviour_and_reloads_identically(history
     assert all(s is not None for s in scores["sequence_score"].to_pylist())
 
 
+@pytest.mark.parametrize("arch", ["lstm", "attention"])
+def test_scoring_in_chunks_gives_the_scores_of_one_pass(history, arch):
+    # Given a trained sequence model and the windows of one day
+    metadata = training.train_sequence(history, ZONE, f"c-{arch}", arch=arch, window=6, epochs=1)
+    model = scoring.load_sequence(history.filesystem, history.root, "test_zone", f"c-{arch}")
+    today = read_parquet(history.filesystem, vessel_hour_key(history.root, date(2025, 1, 7)))
+    values, masks, _ = sequence.build_windows(today, metadata.feature_names, 6)
+    # When the windows go through the network 7 at a time instead of all at once
+    whole, _ = model.model.errors(values, masks, chunk=len(values))
+    chunked, _ = model.model.errors(values, masks, chunk=7)
+    # Then the errors are the same
+    np.testing.assert_allclose(chunked, whole, rtol=1e-5, atol=1e-6)
+
+
 def test_window_never_uses_hours_after_the_scored_one():
     table = _hours(date(2025, 1, 1), 1, np.random.default_rng(0))
     names = features.AIS_FEATURES
@@ -251,6 +265,14 @@ def test_sequence_model_reconstructs_the_ais_features_only_with_weather_as_conte
     np.testing.assert_allclose(reloaded.score(values, masks), calm, rtol=1e-5)
 
 
+def test_sequence_training_stops_early_and_keeps_the_best_weights():
+    table = _hours(date(2025, 1, 1), 3, np.random.default_rng(0))
+    values, masks, _ = sequence.build_windows(table, features.AIS_FEATURES, 6)
+    model = sequence.fit(values, masks, features.AIS_FEATURES, "lstm", epochs=30, lr=1e-2,
+                         early_stopping=(values[:10], masks[:10]), patience=1)  # fmt: skip
+    assert 1 <= model.epochs_run < 30
+
+
 def _explanation(feature: str) -> str:
     return json.dumps([{"feature": feature, "value": 1.0, "contribution": 0.5}])
 
@@ -312,6 +334,61 @@ def test_vessel_summary_reads_score_files_written_before_the_sequence_explanatio
     assert row["sequence_weather_explained_hours"] == 0
 
 
+def _score_hour(hour: int, **values) -> dict:
+    """One scored hour of vessel 1, no alert unless given."""
+    row = {f.name: None for f in scoring.SCORE_SCHEMA}
+    row.update(mmsi=1, zone_id="z", hour_ts=datetime(2025, 1, 8, hour, tzinfo=UTC),
+               iforest_alert=False, sequence_alert=False)  # fmt: skip
+    row.update(values)
+    return row
+
+
+def test_vessel_summary_counts_the_rough_hours_and_keeps_the_worst_weather_met():
+    # Given three hours of one vessel, two in rough weather, the third with no weather known
+    hours = [
+        _score_hour(0, rough_weather=True, wind_gusts_max=18.0, wave_height_mean=2.5),
+        _score_hour(1, rough_weather=True, wind_gusts_max=22.5, wave_height_mean=1.0),
+        _score_hour(2),
+    ]
+    # When the day is summarised
+    table = pa.Table.from_pylist(hours, schema=scoring.SCORE_SCHEMA)
+    (row,) = scoring.vessel_day_scores(table).to_pylist()
+    # Then the rough hours are counted and the worst gusts and waves are kept
+    assert (row["rough_weather_hours"], row["wind_gusts_max_ms"], row["wave_height_max_m"]) == (
+        2,
+        22.5,
+        2.5,
+    )
+
+
+def test_vessel_summary_keeps_the_explanation_of_the_worst_sequence_hour():
+    # Given two sequence alerts, the second worse and explained by the weather
+    hours = [
+        _score_hour(0, sequence_score=0.6, sequence_alert=True, sequence_top_features="a",
+                    sequence_weather_explained=False),
+        _score_hour(1, sequence_score=0.9, sequence_alert=True, sequence_top_features="b",
+                    sequence_weather_explained=True),
+    ]  # fmt: skip
+    # When the day is summarised
+    table = pa.Table.from_pylist(hours, schema=scoring.SCORE_SCHEMA)
+    (row,) = scoring.vessel_day_scores(table).to_pylist()
+    # Then the worst hour's explanation is kept and one of two alert hours is weather-explained
+    assert row["sequence_top_features"] == "b" and row["sequence_max_score"] == 0.9
+    assert (row["sequence_alert_hours"], row["sequence_weather_explained_hours"]) == (2, 1)
+
+
+def test_vessel_summary_leaves_the_weather_unknown_for_score_files_without_it():
+    # Given a score file written before the weather was copied into the scores
+    hours = [_score_hour(0)]
+    later = ("rough_weather", "wind_gusts_max", "wave_height_mean")
+    old_schema = pa.schema([f for f in scoring.SCORE_SCHEMA if f.name not in later])
+    old = pa.Table.from_pylist(hours, schema=old_schema)
+    # When the day is summarised
+    (row,) = scoring.vessel_day_scores(old).to_pylist()
+    # Then the weather it met is unknown, not zero
+    assert row["rough_weather_hours"] is None and row["wind_gusts_max_ms"] is None
+
+
 def test_scores_mark_the_alerts_the_weather_explains(history):
     training.train_iforest(history, ZONE, "v1")
     model = scoring.load_iforest(history.filesystem, history.root, "test_zone", "v1")
@@ -320,5 +397,6 @@ def test_scores_mark_the_alerts_the_weather_explains(history):
     rows = scores.to_pylist()
     assert all(r["rough_weather"] is not None for r in rows)
     assert all((r["iforest_weather_explained"] is None) == (not r["iforest_alert"]) for r in rows)
+    assert [r["wind_gusts_max"] for r in rows] == odd["wind_gusts_max"].to_pylist()
     summary = scoring.vessel_day_scores(scores).to_pylist()
     assert all(r["iforest_weather_explained_hours"] <= r["iforest_alert_hours"] for r in summary)

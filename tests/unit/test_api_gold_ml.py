@@ -72,6 +72,19 @@ def test_vessels_are_sorted_by_a_whitelisted_dimension(session, client):
     assert params == {"limit": 5, "offset": 0}
 
 
+def test_vessels_can_be_sorted_by_the_alerts_the_weather_does_not_explain(session, client):
+    # Given profiles in the ml schema
+    session.tables["vessel_risk_profile"] = [{"mmsi": 2}]
+
+    # When listing them by unexplained alerts
+    client.get("/api/v1/ml/vessels?order=unexplained")
+
+    # Then the weather-explained hours are subtracted, missing ones counting as zero
+    sql, _ = session.calls[0]
+    assert "- coalesce(anomaly_iforest_weather_explained_hours, 0)" in sql
+    assert "- coalesce(anomaly_sequence_weather_explained_hours, 0) desc" in sql
+
+
 def test_an_unknown_order_is_rejected_before_any_query(session, client):
     # When asking for a sort key outside the whitelist
     response = client.get("/api/v1/ml/vessels?order=flag;drop")
@@ -115,3 +128,16 @@ def test_kpis_return_items(session, client):
     session.tables["kpi_sanctions"] = [{"nature": "sanction", "vessels": 2}]
     assert client.get("/api/v1/ml/kpi/daily?days=7").json()["items"][0]["vessels_observed"] == 3315
     assert client.get("/api/v1/ml/kpi/sanctions").json()["items"][0]["nature"] == "sanction"
+
+
+@pytest.mark.parametrize("path", ["/api/v1/ml/kpi/daily?days=7", "/api/v1/ml/vessels/7?days=7"])
+def test_the_period_is_cast_to_an_integer_so_postgres_subtracts_days(session, client, path):
+    # Given a profile (asyncpg would otherwise type :days as a date: "date > integer")
+    session.tables["vessel_risk_profile"] = [{"mmsi": 7}]
+
+    # When asking for a period
+    client.get(path)
+
+    # Then every period filter subtracts an integer number of days from today
+    period_sql = [sql for sql, params in session.calls if "days" in params]
+    assert period_sql and all("current_date - cast(:days as integer)" in sql for sql in period_sql)

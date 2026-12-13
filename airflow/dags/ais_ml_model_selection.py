@@ -14,13 +14,13 @@ with DAG(
     schedule=None,
     catchup=False,
     max_active_runs=1,
-    params={"zone": "danish_waters", "folds": 4, "epochs": 5},
+    params={"zone": "danish_waters", "folds": 4, "windows_per_day": 200},
     tags=["ais", "ml"],
 ) as dag:
     BashOperator(
         task_id="evaluate_models",
         bash_command=(
             f"{CLI} evaluate-models --zone {{{{ params.zone }}}} "
-            "--folds {{ params.folds }} --epochs {{ params.epochs }}"
+            "--folds {{ params.folds }} --windows-per-day {{ params.windows_per_day }}"
         ),
     )

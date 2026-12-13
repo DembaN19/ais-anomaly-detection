@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -102,6 +103,22 @@ def _log(metadata: ArtifactMetadata, model_bytes: bytes) -> str:
         return run.info.run_id
 
 
+def metric_prefix(candidate: str) -> str:
+    """MLflow-safe metric prefix of a candidate name.
+
+    MLflow refuses "[", "=" and "," in metric names: ``attention[hidden=64,lr=0.001]`` becomes
+    ``attention/hidden-64/lr-0.001``.
+
+    Args:
+        candidate: Candidate name, ``family[key=value,...]``.
+
+    Returns:
+        A prefix made of letters, digits, "_", "-", ".", "/" only.
+    """
+    readable = candidate.replace("[", "/").replace("]", "").replace("=", "-").replace(",", "/")
+    return re.sub(r"[^\w\-./]", "_", readable)
+
+
 def log_report(zone_id: str, name: str, report: dict[str, Any]) -> str | None:
     """Log a comparison report as an MLflow run (metrics per candidate, report as artifact).
 
@@ -124,7 +141,7 @@ def log_report(zone_id: str, name: str, report: dict[str, Any]) -> str | None:
             mlflow.set_tags({"zone_id": zone_id, "report": name, "chosen": str(chosen)})
             for candidate, entry in report.get("candidates", {}).items():
                 summary = entry.get("summary") or {}
-                mlflow.log_metrics(_flat_metrics(summary, f"{candidate}."))
+                mlflow.log_metrics(_flat_metrics(summary, f"{metric_prefix(candidate)}."))
             mlflow.log_dict(report, f"{name}.json")
             return run.info.run_id
     except Exception as exc:  # the report is already stored, MLflow only documents it
