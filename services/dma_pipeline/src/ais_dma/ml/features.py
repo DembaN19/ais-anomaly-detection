@@ -181,5 +181,8 @@ def to_matrix(table: pa.Table, names: list[str]) -> np.ndarray:
     """Float matrix of the named columns (null -> NaN)."""
     if table.num_rows == 0:
         return np.zeros((0, len(names)))
-    columns = [pc.fill_null(pc.cast(table[n], pa.float64()), np.nan).to_numpy() for n in names]
-    return np.column_stack(columns).astype(np.float64)
+    # Filled column by column: no list of columns and no stacked copy beside the matrix.
+    matrix = np.empty((table.num_rows, len(names)), dtype=np.float64)
+    for k, name in enumerate(names):
+        matrix[:, k] = pc.fill_null(pc.cast(table[name], pa.float64()), np.nan).to_numpy()
+    return matrix

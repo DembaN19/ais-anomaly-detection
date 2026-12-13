@@ -269,11 +269,17 @@ services:
     build: {context: ., dockerfile: docker/mlflow/Dockerfile}
     environment:
       TZ: *timezone
+      # Server-side jobs (GenAI scorers) are not used: without them, no huey consumers
+      # (~8 processes, ~2 GB) next to the server.
+      MLFLOW_SERVER_ENABLE_JOB_EXECUTION: "false"
     command:
       - mlflow
       - server
       - --host=0.0.0.0
       - --port=5000
+      # One worker (default 4, ~600 MB each): a single user and the training jobs, and the
+      # memory goes to the training worker instead.
+      - --workers=1
       - --backend-store-uri=sqlite:////mlflow/mlflow.db
       - --serve-artifacts
       - --artifacts-destination=/mlflow/artifacts
