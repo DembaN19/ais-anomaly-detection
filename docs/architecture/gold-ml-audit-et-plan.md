@@ -1,6 +1,7 @@
 # Gold ML — audit de l'existant et plan (cahier des charges v2.0)
 
-Statut : **en cours de réalisation** — l'avancement est suivi au §5 (mis à jour à chaque livraison).
+Statut : **en cours de réalisation** — historique 2025-01-01 → 2026-11-30 traité (2026-12-13), reste
+l'entraînement des modèles sur ces données ; l'avancement est suivi au §5 (mis à jour à chaque livraison).
 Décisions validées le 2026-12-03 : [`docs/cdc-v2/00-audit-et-plan.md`](../cdc-v2/00-audit-et-plan.md) §4 ;
 sources vérifiées : [`docs/cdc-v2/01-sources.md`](../cdc-v2/01-sources.md) ; exploitation :
 [`docs/runbooks/gold-ml-dma.md`](../runbooks/gold-ml-dma.md).
@@ -49,7 +50,8 @@ Principe : **un seul code de traitement par jour, deux modes de déclenchement**
 ```text
 DMA ZIP (jour J) -> Bronze : ZIP vérifié en temporaire + manifeste (sha256, ETag, CRC64NVME) — ZIP non conservé (D3)
                  -> Silver : Parquet jour (types, unités UTC, dédoublonnage, qualité, quarantaine)
-                 -> Météo  : Open-Meteo ERA5 + Marine (cache mensuel par cellule, jointure Gold, sans futur)
+                 -> Météo  : Open-Meteo ERA5 + Marine, serveur auto-hébergé (cache mensuel par cellule,
+                             jointure Gold, sans futur)
                  -> Gold ML: Parquet partitionné par jour (features, indicateurs, scores, provenance)
                  -> Postgres : agrégats compacts par navire/jour pour l'API, dbt et le tableau de bord
 ```
@@ -90,8 +92,8 @@ Légende : ✅ fait et testé · 🟡 partiel · ⬜ à faire.
 | 0 | Audit | ✅ | Ce document + `docs/cdc-v2/00-audit-et-plan.md` |
 | 1 | Vérification des sources | ✅ | `docs/cdc-v2/01-sources.md` : DMA, Open-Meteo, UK / OFAC / OpenSanctions |
 | 2 | Prototype 1 jour + météo | ✅ | Silver/Gold/événements ; URL vérifiées, ZIP non conservé, empreintes S3 ; météo ERA5 + Marine ; benchmark réel du 2025-03-01 (§5.1) |
-| 3 | Backfill 2025–2026 + DAG quotidien | ✅ code / ⬜ exécution | DAGs `ais_dma_backfill` / `ais_dma_daily`, reprise par manifeste, ré-enrichissement météo des jours `partial` ; le backfill complet reste à lancer |
-| 4 | Référentiels et événements | ✅ | Coupures AIS, candidats STS, identité ✅ ; snapshots UK / OFAC / OpenSanctions + rapprochement IMO / MMSI / nom + revue humaine ✅ (`referentials.py`, `sanctions.py`, DAG `ais_referentials`) ; STS filtrés ; sortie par navire à dimensions séparées `ml.vessel_risk_profile` ✅ |
+| 3 | Backfill 2025–2026 + DAG quotidien | ✅ | DAGs `ais_dma_backfill` / `ais_dma_daily`, reprise par manifeste, ré-enrichissement météo des jours `partial` ; **backfill exécuté : 699 jours, 0 échec (§5.2)** |
+| 4 | Référentiels et événements | ✅ | Coupures AIS, candidats STS (règle en couches, détecteur v3), identité ✅ ; snapshots UK / OFAC / OpenSanctions + rapprochement IMO / MMSI / nom + revue humaine ✅ (`referentials.py`, `sanctions.py`, DAG `ais_referentials`) ; STS filtrés ; sortie par navire à dimensions séparées `ml.vessel_risk_profile` ✅ |
 | 5 | Modèles (Isolation Forest, LSTM, fusion météo) | ✅ code / ⬜ entraînement réel | Features navire-heure, Isolation Forest (stabilité, seuil de validation), LSTM-AE et encodeur à attention, comparaison AIS seul / AIS + météo (`ml/`) ; **reste : entraîner sur l'historique réel** |
 | 6 | SHAP et KPI | ✅ | SHAP global et local ; `ml.kpi_daily` et `ml.kpi_sanctions` avec dénominateurs ; revue humaine (CLI) ; API `/api/v1/ml/*` et onglet « Gold ML » du front |
 | 7 | Production (artefacts, registre, rollback) | ✅ | Artefacts immuables par zone, version épinglée, prédiction de référence au chargement, `rescore`, MLflow (suivi + Model Registry, service compose) |
@@ -116,10 +118,46 @@ Conclusions :
 - **STS** : trop de candidats (ports, mouillages) → traité : exclusion marquée (statut déclaré, zones
   portuaires déduites de l'AIS) ; 3 747 candidats non exclus sur 16 352.
 
+### 5.2 Bilan du backfill — 2025-01-01 → 2026-11-30 (terminé le 2026-12-13)
+
+Code `dma-3` sur les 699 jours, détecteur STS v3 partout.
+
+| Mesure | Valeur |
+|---|---|
+| Jours | 699 / 699 traités, 0 en échec ou en attente ; 606 avec météo complète, 93 `partial` (janvier–juin 2025) |
+| Archives DMA lues | 455 Go compressés, non conservées (D3) |
+| Lignes lues / doublons / quarantaine | 13,44 G / 5,74 G (43 %) / 306 M |
+| Silver / Gold (observations) | 7,71 G / 7,32 G lignes |
+| Heures-navire (features ML) | 51,6 M |
+| Navires-jours (Postgres) / navires distincts | 3,47 M / 68 297 |
+| Événements (Postgres) | 3,23 M coupures AIS · 6,42 M événements d'identité · 437 171 candidats STS dont **79 523 non exclus** (74 693 STS, 4 830 soutages) |
+| Stockage MinIO | Gold ML 11,1 Go · Silver 0,8 Go · cache météo 0,3 Go (détail purgé, §5.1) |
+
+Météo des 93 jours `partial`, mesurée sur les heures-navire (position moyenne, filtre de la zone
+`danish_waters` de l'entraînement) :
+
+| | Observations | Sans météo | Heures-navire touchées |
+|---|---|---|---|
+| Dans la zone | 951,9 M | 60 406 (0,006 %) | 4 014 / 6,26 M (0,06 %) |
+| Hors zone | 6,8 M | 907 610 (13,3 %) | 23 583 / 117 413 (20 %) |
+
+Les manques sont presque tous hors de la zone (cellules terrestres ou lointaines demandées avant la
+bbox météo) : négligeables pour l'entraînement, qui garde `weather_missing_rate` comme feature. Ils
+peuvent être comblés sans quota par `cli refresh-weather` via le serveur local si besoin.
+
+Déroulé : quota Open-Meteo public épuisé dès juillet 2025 (≈ 1 mois traité par jour) → bbox météo
+et échec bloquant sur quota (!36), puis serveur Open-Meteo auto-hébergé synchronisé depuis le bucket
+open-data, valeurs identiques à 100 % à l'API publique (!37) : ~2 à 5 min par jour ensuite. Les jours
+de janvier à juin ont été rejoués pour la règle STS v3 avec leur météo en cache (aucun appel).
+
 ### Journal
 
 | Date | Étape | Livraison |
 |---|---|---|
+| 2026-12-13 | 3 | Backfill terminé : 699 jours, 0 échec, STS v3 rejoué sur janvier–juin 2025, stack complète redémarrée (MLflow compris) (§5.2) |
+| 2026-12-11 | 3 | Météo par un serveur Open-Meteo auto-hébergé (`open-meteo`, `open-meteo-sync`, `DMA_WEATHER_API_URL`), sans quota, valeurs identiques à l'API publique (!37) |
+| 2026-12-11 | 3 | Météo demandée dans la bbox de la zone ML seule (grille 0,25°), quota épuisé = échec du jour au lieu d'un `partial` définitif, mode cache seul (!36) |
+| 2026-12-11 | 4 | Règle STS en couches (détecteur v3) pour réduire les faux positifs (!35) |
 | 2026-12-03 | 0–1 | Audit, décisions D1–D4, vérification des sources |
 | 2026-12-06 | 2–4 | Pipeline DMA (Bronze → Silver → Gold → Postgres), DAGs backfill / quotidien, événements |
 | 2026-12-06 | 2 | URL vérifiées par défaut (préfixe `2025/` avant le 2025-02-27), ZIP non conservé (D3, `DMA_KEEP_ARCHIVES` pour l'inverse), ETag/CRC64NVME au manifeste, migration automatique des colonnes du manifeste, couche `weather` (Open-Meteo ERA5 + Marine) |
@@ -138,9 +176,9 @@ Conclusions :
 - Volume : 2,3 To ne tient pas dans PostgreSQL ; le Gold observation (389 Mo/jour mesurés) dépasse le
   disque disponible sur 699 jours (§5.1).
 - Latence ERA5 : la météo la plus récente peut manquer ; d'où le re-enrichissement des derniers jours.
-- Quota Open-Meteo gratuit (10 000 appels/jour, chaque point compte) : le cache mensuel par cellule
-  limite les appels, mais le backfill peut épuiser le quota ; les jours restent alors `partial`
-  et sont repris par `cli refresh-weather`.
+- Quota Open-Meteo gratuit (10 000 appels/jour, chaque point compte) : levé par le serveur
+  auto-hébergé ; il dépend de la synchro du bucket open-data (ERA5 publié avec ~5 jours de retard,
+  `open-meteo-sync` toutes les 6 h). Revenir à l'API publique (`DMA_WEATHER_API_URL=`) réexpose au quota.
 - Couverture : une coupure AIS près des côtes danoises peut refléter la couverture des récepteurs, pas un
   comportement ; les indicateurs `dark` doivent porter ce contexte.
 - Sanctions : rapprochement sur le dernier snapshot seulement (pas de statut historique) ; l'OFAC ne
