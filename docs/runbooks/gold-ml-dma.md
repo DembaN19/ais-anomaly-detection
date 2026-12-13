@@ -195,21 +195,42 @@ Configuration par zone : `config/ml/zones/<zone>.json` (source, emprise, périod
 train < validation < test sans chevauchement, échantillonnage, quantile d'alerte). Une nouvelle
 zone ou source s'ajoute par un fichier, sans toucher au code.
 
+Échantillonnage de `danish_waters` : 5 000 heures-navire par jour au plus (1,8 M en
+entraînement, 0,76 M en validation, 0,92 M en test). Chaque jour est converti en matrice dès sa
+lecture ; l'ajustement scikit-learn (imputation, mise à l'échelle, forêt) prend environ 5 fois
+la matrice en pointe. À 20 000 par jour (7,3 M en entraînement), le worker dépassait la mémoire
+de la VM (12 Go). Les arbres ne voient de toute façon que 256 à 1 024 lignes chacun.
+
 Entraînement (DAG manuel `ais_ml_training`, ou CLI) — il ne change **jamais** ce que le pipeline
 quotidien utilise :
 
 ```bash
-cli train-iforest  --zone danish_waters --version if-2026-12-06
+cli train-iforest  --zone danish_waters --version if-2026-12-06   # AIS seul
 cli train-sequence --zone danish_waters --version seq-2026-12-06 --arch lstm   # ou attention
 cli models --zone danish_waters
 ```
 
-- Isolation Forest : plusieurs réglages, gardé celui dont les scores de validation sont les plus
+- **La météo est un contexte, jamais une anomalie** (décision du 2026-12-13) : un changement de
+  cap ou de vitesse par gros temps peut être un évitement légitime, alors qu'une tempête seule
+  n'est pas un comportement de navire. En entrée de l'Isolation Forest, la météo faisait isoler
+  les heures de tempête (pression, vagues et rafales en tête du SHAP global de la version `v1`).
+- Isolation Forest : variables AIS seules (`--weather-input` pour comparer avec la météo en
+  entrée) ; plusieurs réglages, gardé celui dont les scores de validation sont les plus
   stables entre deux graines ; seuil = quantile de validation ; SHAP global dans les métriques,
   SHAP local (3 variables) pour chaque heure en alerte.
+- Gros temps : une heure dont le vent moyen, les rafales, les vagues ou la houle atteignent le
+  95e centile de la période d'entraînement (seuils dans `params.weather_thresholds` de la
+  version) ; `rough_weather` dans les scores. Une alerte dont la première variable SHAP est une
+  manœuvre (vitesse, cap, écart cap/route, giration) par gros temps est marquée
+  `iforest_weather_explained` : gardée et affichée, avec une priorité moindre, jamais supprimée
+  (`iforest_weather_explained_hours` par navire et par jour). La destination déclarée n'est pas
+  encore prise en compte (absente de Gold).
 - Séquences : fenêtres de 24 h se terminant à l'heure notée (jamais d'heure future), heures
-  absentes masquées ; LSTM-AE ou encodeur à attention ; le modèle AIS + météo est comparé au
-  modèle AIS seul sur les mêmes fenêtres (`metrics.ais_only`, `test_alert_jaccard`).
+  absentes masquées ; LSTM-AE ou encodeur à attention. Le modèle reçoit l'AIS et la météo mais
+  ne reconstruit (et ne note) que l'AIS : il apprend le comportement normal compte tenu de la
+  météo. Il est comparé au même modèle sans météo, sur les mêmes fenêtres et les mêmes cibles
+  (`metrics.ais_only`, `test_alert_jaccard`, `weather_context_error_reduction` : baisse
+  relative de l'erreur de validation apportée par le contexte météo).
 - **Aucune vérité terrain** : les métriques sont des stabilités, taux d'alerte et erreurs de
   reconstruction, jamais une précision. Un score élevé signifie « inhabituel », pas « illicite ».
 

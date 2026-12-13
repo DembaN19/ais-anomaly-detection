@@ -117,7 +117,7 @@ def _models_command(ctx: pipeline.Context, args: argparse.Namespace) -> int:
         return 0
     zone = load_zone(zone_id)
     if args.command == "train-iforest":
-        metadata = training.train_iforest(ctx, zone, args.version, not args.no_weather)
+        metadata = training.train_iforest(ctx, zone, args.version, args.weather_input)
     else:
         metadata = training.train_sequence(
             ctx, zone, args.version, args.arch, args.window, args.epochs
@@ -156,7 +156,11 @@ def main(argv: list[str] | None = None) -> int:
     train_if = sub.add_parser("train-iforest", help="train a new Isolation Forest version")
     train_if.add_argument("--version", required=True)
     train_if.add_argument("--zone", default=None, help="default: DMA_MODEL_ZONE")
-    train_if.add_argument("--no-weather", action="store_true")
+    train_if.add_argument(
+        "--weather-input",
+        action="store_true",
+        help="also give the weather as inputs (comparison only: it isolates storms)",
+    )
     train_seq = sub.add_parser("train-sequence", help="train a new sequence-model version")
     train_seq.add_argument("--version", required=True)
     train_seq.add_argument("--zone", default=None, help="default: DMA_MODEL_ZONE")

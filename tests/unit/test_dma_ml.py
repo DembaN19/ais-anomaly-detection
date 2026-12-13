@@ -10,7 +10,14 @@ from dma_fakes import START
 from services.dma_pipeline.src.ais_dma import pipeline
 from services.dma_pipeline.src.ais_dma.io import exists, read_parquet, write_parquet
 from services.dma_pipeline.src.ais_dma.layout import scores_key, vessel_hour_key
-from services.dma_pipeline.src.ais_dma.ml import features, registry, scoring, sequence, training
+from services.dma_pipeline.src.ais_dma.ml import (
+    features,
+    registry,
+    scoring,
+    sequence,
+    training,
+    weather_context,
+)
 from services.dma_pipeline.src.ais_dma.ml.zones import Split, ZoneConfig, load_zone
 
 pytest.importorskip("sklearn")
@@ -82,7 +89,9 @@ def test_scoring_is_disabled_until_a_version_is_pinned(ctx):
 def test_iforest_is_versioned_immutable_and_scores_outliers_higher(history):
     metadata = training.train_iforest(history, ZONE, "v1")
     assert metadata.metrics["note"].startswith("no labels")
-    assert set(metadata.metrics["shap_global"]) == set(training.feature_names(True))
+    assert set(metadata.metrics["shap_global"]) == set(features.AIS_FEATURES)
+    assert metadata.feature_names == features.AIS_FEATURES
+    assert set(metadata.params["weather_thresholds"]) == set(weather_context.SEVERITY_FEATURES)
     with pytest.raises(registry.ArtifactError, match="immutable"):
         training.train_iforest(history, ZONE, "v1")
     model = scoring.load_iforest(history.filesystem, history.root, "test_zone", "v1")
@@ -117,6 +126,8 @@ def test_a_model_of_another_zone_or_a_tampered_artifact_is_refused(history):
 def test_sequence_model_compares_weather_fusion_and_reloads_identically(history, arch):
     metadata = training.train_sequence(history, ZONE, f"s-{arch}", arch=arch, window=6, epochs=1)
     assert {"ais_weather", "ais_only", "test_alert_jaccard"} <= set(metadata.metrics)
+    assert "weather_context_error_reduction" in metadata.metrics
+    assert metadata.params["targets"] == features.AIS_FEATURES
     model = scoring.load_sequence(history.filesystem, history.root, "test_zone", f"s-{arch}")
     day = date(2025, 1, 7)
     today = read_parquet(history.filesystem, vessel_hour_key(history.root, day))
@@ -180,3 +191,85 @@ def test_sequence_windows_are_capped_per_day(history):
     split = Split(date(2025, 1, 2), date(2025, 1, 3))
     values, masks = training.load_windows(history, ZONE, split, names, window=6, seed=0)
     assert values.shape == (2 * ZONE.max_windows_per_day, 6, len(names))
+
+
+def test_training_matrix_has_the_sampled_rows_of_the_period_and_their_keys(history):
+    # Given the model inputs with weather
+    names = training.feature_names(True)
+    # When a period is loaded for training
+    x, keys = training.load_matrix(history, ZONE, ZONE.train, seed=0, names=names)
+    # Then each sampled row is a matrix row, and the keys follow the same order
+    assert x.shape == (4 * 6 * 24, len(names))  # 4 train days, 6 vessels, 24 hours
+    assert keys.column_names == ["mmsi", "hour_ts"] and keys.num_rows == len(x)
+
+
+def test_training_reads_only_the_keys_inputs_and_position(history):
+    names = training.feature_names(False)
+    day = training.read_day(history, ZONE, date(2025, 1, 1), training.model_columns(names))
+    assert day.column_names == ["mmsi", "hour_ts", *names, "latitude_mean", "longitude_mean"]
+
+
+def test_to_matrix_keeps_the_column_order_and_turns_nulls_into_nan():
+    table = pa.table({"a": [1.0, None], "b": pa.array([3, 4], pa.int64())})
+    matrix = features.to_matrix(table, ["b", "a"])
+    assert matrix.dtype == np.float64
+    np.testing.assert_array_equal(matrix, [[3.0, 1.0], [4.0, np.nan]])
+
+
+def test_sequence_model_reconstructs_the_ais_features_only_with_weather_as_context():
+    # Given windows of AIS + weather inputs
+    table = _hours(date(2025, 1, 1), 3, np.random.default_rng(0))
+    names = training.feature_names(True)
+    values, masks, _ = sequence.build_windows(table, names, 6)
+    # When the model is trained with the AIS features as targets
+    model = sequence.fit(values, masks, names, "lstm", epochs=1, targets=features.AIS_FEATURES)
+    # Then it reads every input but reconstructs (and scores) the AIS behaviour only
+    assert model.module.head.out_features == len(features.AIS_FEATURES)
+    calm = model.score(values, masks)
+    storm = values.copy()
+    storm[:, :, [names.index(n) for n in features.WEATHER_FEATURES]] += 50.0
+    assert np.all(np.isfinite(model.score(storm, masks))) and calm.shape == (len(values),)
+    reloaded = sequence.loads(sequence.dumps(model), "lstm", names, 6, model.hidden,
+                              features.AIS_FEATURES)  # fmt: skip
+    np.testing.assert_allclose(reloaded.score(values, masks), calm, rtol=1e-5)
+
+
+def _explanation(feature: str) -> str:
+    return json.dumps([{"feature": feature, "value": 1.0, "contribution": 0.5}])
+
+
+@pytest.mark.parametrize(
+    ("alert", "feature", "is_rough", "expected"),
+    [
+        (True, "course_change_max_deg", True, True),  # manoeuvre in a storm: explicable
+        (True, "course_change_max_deg", False, False),  # same manoeuvre in calm weather
+        (True, "n_gaps", True, False),  # a gap is not a weather avoidance
+        (False, None, True, None),  # not an alert
+    ],
+)
+def test_an_alert_led_by_a_manoeuvre_in_rough_weather_is_explained(
+    alert, feature, is_rough, expected
+):
+    text = _explanation(feature) if feature else None
+    result = weather_context.explained(np.array([alert]), [text], np.array([is_rough]))
+    assert result == [expected]
+
+
+def test_rough_weather_is_relative_to_the_training_thresholds():
+    x = np.column_stack([np.arange(100.0)] * len(weather_context.SEVERITY_FEATURES))
+    limits = weather_context.thresholds(x)
+    assert limits["wind_gusts_max"] == pytest.approx(94.05)
+    table = pa.table({"wind_gusts_max": [10.0, 99.0, None], "wave_height_mean": [1.0, 2.0, 3.0]})
+    assert weather_context.rough(table, limits).tolist() == [False, True, False]
+
+
+def test_scores_mark_the_alerts_the_weather_explains(history):
+    training.train_iforest(history, ZONE, "v1")
+    model = scoring.load_iforest(history.filesystem, history.root, "test_zone", "v1")
+    odd = _hours(date(2025, 1, 8), 3, np.random.default_rng(5), odd=True)
+    scores = scoring.score_day("test_zone", odd, None, model, None)
+    rows = scores.to_pylist()
+    assert all(r["rough_weather"] is not None for r in rows)
+    assert all((r["iforest_weather_explained"] is None) == (not r["iforest_alert"]) for r in rows)
+    summary = scoring.vessel_day_scores(scores).to_pylist()
+    assert all(r["iforest_weather_explained_hours"] <= r["iforest_alert_hours"] for r in summary)
