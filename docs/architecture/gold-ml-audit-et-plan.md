@@ -94,7 +94,7 @@ Légende : ✅ fait et testé · 🟡 partiel · ⬜ à faire.
 | 2 | Prototype 1 jour + météo | ✅ | Silver/Gold/événements ; URL vérifiées, ZIP non conservé, empreintes S3 ; météo ERA5 + Marine ; benchmark réel du 2025-03-01 (§5.1) |
 | 3 | Backfill 2025–2026 + DAG quotidien | ✅ | DAGs `ais_dma_backfill` / `ais_dma_daily`, reprise par manifeste, ré-enrichissement météo des jours `partial` ; **backfill exécuté : 699 jours, 0 échec (§5.2)** |
 | 4 | Référentiels et événements | ✅ | Coupures AIS, candidats STS (règle en couches, détecteur v3), identité ✅ ; snapshots UK / OFAC / OpenSanctions + rapprochement IMO / MMSI / nom + revue humaine ✅ (`referentials.py`, `sanctions.py`, DAG `ais_referentials`) ; STS filtrés ; sortie par navire à dimensions séparées `ml.vessel_risk_profile` ✅ |
-| 5 | Modèles (Isolation Forest, LSTM, fusion météo) | ✅ code / ⬜ entraînement réel | Features navire-heure, Isolation Forest (stabilité, seuil de validation), LSTM-AE et encodeur à attention, comparaison AIS seul / AIS + météo (`ml/`) ; **reste : entraîner sur l'historique réel** |
+| 5 | Modèles (Isolation Forest, LSTM, météo en contexte) | 🟡 | Premières versions entraînées sur l'historique réel (§5.3) : Isolation Forest `v2` (AIS seul) et LSTM `v2` (météo en contexte), alertes « expliquées par la météo » ; **reste : choisir et épingler les versions, `rescore`, activer le quotidien** |
 | 6 | SHAP et KPI | ✅ | SHAP global et local ; `ml.kpi_daily` et `ml.kpi_sanctions` avec dénominateurs ; revue humaine (CLI) ; API `/api/v1/ml/*` et onglet « Gold ML » du front |
 | 7 | Production (artefacts, registre, rollback) | ✅ | Artefacts immuables par zone, version épinglée, prédiction de référence au chargement, `rescore`, MLflow (suivi + Model Registry, service compose) |
 
@@ -150,10 +150,51 @@ et échec bloquant sur quota (!36), puis serveur Open-Meteo auto-hébergé synch
 open-data, valeurs identiques à 100 % à l'API publique (!37) : ~2 à 5 min par jour ensuite. Les jours
 de janvier à juin ont été rejoués pour la règle STS v3 avec leur météo en cache (aucun appel).
 
+### 5.3 Premiers entraînements — zone `danish_waters` (2026-12-13)
+
+Entraînement 2025, validation janvier–mai 2026, test juin–novembre 2026 ; 5 000 heures-navire par
+jour au plus (1,83 M / 0,76 M / 0,92 M lignes) ; aucune vérité terrain, donc aucune précision.
+
+**Décision** : la météo est un contexte du comportement, jamais une anomalie en soi (un changement
+de cap par gros temps peut être un évitement légitime). La `v1` de l'Isolation Forest, avec la
+météo en entrée, isolait les tempêtes : pression, vagues, rafales, vent et houle en tête du SHAP
+global. D'où la `v2` (runbook, « Modèles »).
+
+| | Isolation Forest `v1` (météo en entrée) | Isolation Forest `v2` (AIS seul) |
+|---|---|---|
+| Réglage retenu | 300 arbres, 512 lignes, 70 % des variables | idem |
+| Stabilité (Spearman entre 2 graines, validation) | 0,994 | 0,995 |
+| Alertes en test (seuil = 99e centile de validation) | 0,88 % | 0,98 % |
+| Variables les plus influentes (SHAP global) | pression, vagues, rafales, vent, houle | écart cap/route, taux de changement de cap, changement de cap max, vitesse max, nombre de messages |
+
+Gros temps (95e centile 2025 de la zone) : vent moyen 10,4 m/s, rafales 15,7 m/s, vagues 1,68 m,
+houle 0,96 m. Sur un jour par semaine de la période de test (2,2 M heures-navire) : 9,4 % des
+heures par gros temps, 0,94 % en alerte, dont **3,4 % expliquées par une manœuvre par gros temps**.
+
+LSTM `v2` (fenêtres de 24 h, 5 passes, 182 500 / 75 500 / 91 500 fenêtres) :
+
+| | AIS + météo en contexte | AIS seul |
+|---|---|---|
+| Erreur de reconstruction de l'AIS, validation / test | 1,27 / 1,48 | 1,17 / 1,31 |
+| Alertes en test | 1,15 % | 0,99 % |
+
+- Le contexte météo **n'améliore pas** encore la reconstruction (−8 %, `weather_context_error_reduction`)
+  et les deux modèles alertent sur des fenêtres différentes (Jaccard 0,27). Avec 5 passes et une
+  taille cachée de 32, six entrées de plus semblent surtout à apprendre : à revoir (plus de passes,
+  taille cachée) avant d'épingler un modèle de séquences.
+- Le test (été–automne 2026) a une erreur plus haute que la validation (hiver–printemps) dans les
+  deux cas : saisonnalité à surveiller.
+- Mémoire : 4 Go de pointe pour l'Isolation Forest et 2,8 Go pour les séquences, après
+  correctifs (MR !39 : chargement jour par jour, 5 000 lignes/jour, MLflow allégé). La préparation
+  des fenêtres prend ~1 h 30 (toutes les fenêtres du jour construites puis 500 tirées) :
+  tirer les fins de fenêtre d'abord la ramènerait à quelques minutes.
+
 ### Journal
 
 | Date | Étape | Livraison |
 |---|---|---|
+| 2026-12-13 | 5 | Premiers entraînements réels : Isolation Forest `v1` (météo en entrée, isole les tempêtes) puis `v2` (AIS seul), LSTM `v2` (météo en contexte), alertes expliquées par la météo (§5.3, !39) |
+| 2026-12-13 | 4 | Sanctions : snapshots UK / OFAC / OpenSanctions du jour, 20 215 correspondances à revoir, 14 989 profils de risque ; DAG `ais_referentials` réactivé (07:00) |
 | 2026-12-13 | 3 | Backfill terminé : 699 jours, 0 échec, STS v3 rejoué sur janvier–juin 2025, stack complète redémarrée (MLflow compris) (§5.2) |
 | 2026-12-11 | 3 | Météo par un serveur Open-Meteo auto-hébergé (`open-meteo`, `open-meteo-sync`, `DMA_WEATHER_API_URL`), sans quota, valeurs identiques à l'API publique (!37) |
 | 2026-12-11 | 3 | Météo demandée dans la bbox de la zone ML seule (grille 0,25°), quota épuisé = échec du jour au lieu d'un `partial` définitif, mode cache seul (!36) |
