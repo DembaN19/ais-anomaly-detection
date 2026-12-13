@@ -1,0 +1,301 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Architecture — AIS détecteur d'anomalies</title>
+<style>
+:root{--page:#f9f9f7;--surface:#fff;--ink:#0b0b0b;--ink-2:#52514e;--muted:#898781;--line:#d6d5cd;--border:rgba(11,11,11,.1);
+  --g-rt:#2a78d6;--g-an:#1baf7a;--g-ml:#eb6834;--g-ops:#8a63d2;--hl:#0b0b0b}
+[data-theme=dark]{--page:#0d0d0d;--surface:#1a1a19;--ink:#f0efec;--ink-2:#c3c2b7;--muted:#898781;--line:#3a3a37;--border:rgba(255,255,255,.1);
+  --g-rt:#3987e5;--g-an:#199e70;--g-ml:#d95926;--g-ops:#9b7be0;--hl:#f0efec}
+*{box-sizing:border-box}
+body{margin:0;font:14px/1.45 Inter,system-ui,-apple-system,sans-serif;background:var(--page);color:var(--ink);height:100vh;display:grid;grid-template-rows:auto auto 1fr}
+header{display:flex;align-items:center;gap:16px;padding:14px 20px;border-bottom:1px solid var(--border);background:var(--surface)}
+header h1{font-size:17px;margin:0;font-weight:650}
+header .sub{color:var(--muted);font-size:12px}
+header .spacer{flex:1}
+input[type=search]{font:inherit;padding:6px 10px;border:1px solid var(--border);border-radius:8px;background:var(--page);color:var(--ink);width:220px}
+button{font:inherit;cursor:pointer;color:inherit}
+.btn{border:1px solid var(--border);background:var(--surface);border-radius:8px;padding:6px 10px}
+.btn:hover{border-color:var(--ink-2)}
+.flows{display:flex;gap:6px;flex-wrap:wrap;padding:10px 20px;border-bottom:1px solid var(--border);background:var(--surface);align-items:center}
+.flows .label{font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);font-weight:600;margin-right:4px}
+.flow-btn{border:1px solid var(--border);background:var(--page);border-radius:999px;padding:5px 12px;font-size:13px;display:inline-flex;align-items:center;gap:6px}
+.flow-btn.active{border-color:var(--ink);font-weight:600;background:var(--surface)}
+.dot{width:8px;height:8px;border-radius:50%;display:inline-block}
+main{display:grid;grid-template-columns:1fr 400px;min-height:0}
+.canvas{overflow:auto;position:relative}
+svg{display:block;width:100%;height:auto;min-width:960px}
+.layer-label{font-size:11px;fill:var(--muted);text-transform:uppercase;letter-spacing:.08em;font-weight:600}
+.edge{fill:none;stroke:var(--line);stroke-width:1.5;transition:opacity .2s,stroke .2s}
+.edge-label{font-size:10px;fill:var(--ink-2);paint-order:stroke;stroke:var(--page);stroke-width:4px;opacity:0;transition:opacity .2s}
+.edge-label.on{opacity:1}
+.node{cursor:pointer;transition:opacity .2s}
+.node rect.box{fill:var(--surface);stroke:var(--border);stroke-width:1}
+.node:hover rect.box{stroke:var(--ink-2)}
+.node .title{font-size:13px;font-weight:600;fill:var(--ink)}
+.node .kind{font-size:11px;fill:var(--muted)}
+.node.on rect.box{stroke:var(--hl);stroke-width:2}
+.dim .node:not(.on){opacity:.25}
+.dim .edge:not(.on){opacity:.12}
+.edge.on{stroke:var(--hl);stroke-width:2}
+.node .badge{font-size:10px;font-weight:700;fill:var(--surface)}
+aside{border-left:1px solid var(--border);background:var(--surface);overflow:auto;padding:18px 20px}
+aside h2{font-size:18px;margin:2px 0 6px}
+aside h3{font-size:12px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);margin:18px 0 6px}
+.eyebrow{font-size:11px;text-transform:uppercase;letter-spacing:.08em;color:var(--muted);font-weight:600}
+.files a{display:block;font:12px ui-monospace,Menlo,monospace;color:var(--ink-2);padding:3px 0;word-break:break-all}
+.files a:hover{color:var(--ink)}
+ul.plain{list-style:none;padding:0;margin:0;display:grid;gap:6px}
+.link{border:0;background:none;padding:0;text-decoration:underline;text-underline-offset:2px}
+.steps{list-style:none;padding:0;margin:8px 0;display:grid;gap:6px;counter-reset:s}
+.steps li{border:1px solid var(--border);border-radius:10px;padding:8px 12px;cursor:pointer;background:var(--page)}
+.steps li.current{border-color:var(--ink);background:var(--surface)}
+.steps li b{display:block;font-size:13px}
+.steps li p{margin:4px 0 0;color:var(--ink-2);font-size:13px;display:none}
+.steps li.current p{display:block}
+.steps li.current .files{display:block}
+.steps .files{display:none;margin-top:6px}
+.nav{display:flex;gap:6px;align-items:center;margin-top:8px}
+.nav .count{color:var(--muted);font-size:12px;margin-left:auto}
+.legend{display:flex;gap:12px;flex-wrap:wrap;font-size:12px;color:var(--ink-2)}
+.legend button{border:0;background:none;display:inline-flex;align-items:center;gap:6px;padding:0}
+.legend button.off{opacity:.35}
+.hint{color:var(--muted);font-size:12px}
+kbd{font:11px ui-monospace,Menlo,monospace;border:1px solid var(--border);border-radius:4px;padding:0 4px}
+@media(max-width:1000px){main{grid-template-columns:1fr}aside{border-left:0;border-top:1px solid var(--border)}}
+@media(prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+</head>
+<body>
+<header>
+  <div><h1 id="title"></h1><div class="sub">Architecture interactive · cliquer un composant ou choisir un parcours</div></div>
+  <div class="spacer"></div>
+  <input type="search" id="search" placeholder="Chercher (composant, fichier…)" aria-label="Chercher">
+  <button class="btn" id="theme" aria-label="Changer de thème">◐</button>
+</header>
+<nav class="flows" id="flows" aria-label="Parcours"><span class="label">Parcours</span></nav>
+<main>
+  <div class="canvas"><svg id="map" role="img" aria-label="Carte des composants"></svg></div>
+  <aside id="panel" aria-live="polite"></aside>
+</main>
+<script src="architecture.js"></script>
+<script>
+(() => {
+  const A = window.ARCHITECTURE;
+  const $ = s => document.querySelector(s);
+  const svg = $('#map'), panel = $('#panel');
+  const NS = 'http://www.w3.org/2000/svg';
+  const W = 200, H = 52, COL = 250, GAP = 16, TOP = 48, LEFT = 24;
+  const byId = Object.fromEntries(A.nodes.map(n => [n.id, n]));
+  const edges = A.edges.map(([from, to, label]) => ({ from, to, label }));
+  const hidden = new Set();
+  let state = { flow: null, step: 0, node: null };
+  let timer = null;
+
+  $('#title').textContent = A.title;
+  document.title = `Architecture — ${A.title}`;
+
+  // Layout: one column per layer, nodes stacked in declaration order.
+  const pos = {};
+  A.layers.forEach((layer, c) => {
+    A.nodes.filter(n => n.layer === layer.id).forEach((n, r) => { pos[n.id] = { x: LEFT + c * COL, y: TOP + r * (H + GAP) }; });
+  });
+  const width = LEFT * 2 + (A.layers.length - 1) * COL + W;
+  const height = TOP + Math.max(...Object.values(pos).map(p => p.y)) + H + 24;
+    svg.setAttribute('viewBox', `0 0 ${width} ${height}`);
+
+  const el = (tag, attrs, parent) => {
+    const e = document.createElementNS(NS, tag);
+    for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v);
+    parent && parent.appendChild(e);
+    return e;
+  };
+  const color = n => A.groups[n.group]?.color ?? 'var(--muted)';
+  const fileLink = f => `<a href="${A.repo}${f}" target="_blank" rel="noreferrer">${f}</a>`;
+  const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+
+  A.layers.forEach((layer, c) => {
+    const t = el('text', { x: LEFT + c * COL, y: 24, class: 'layer-label' }, svg);
+    t.textContent = layer.label;
+  });
+
+  const edgeLayer = el('g', {}, svg), labelLayer = el('g', {}, svg), nodeLayer = el('g', {}, svg);
+  edges.forEach(e => {
+    const a = pos[e.from], b = pos[e.to];
+    let d, lx, ly;
+    if (a.x === b.x) { // same column: arc on the right side
+      const x = a.x + W, y1 = a.y + H / 2, y2 = b.y + H / 2, bend = 40;
+      d = `M${x},${y1} C${x + bend},${y1} ${x + bend},${y2} ${x},${y2}`; lx = x + bend - 6; ly = (y1 + y2) / 2;
+    } else {
+      const forward = b.x > a.x;
+      const x1 = forward ? a.x + W : a.x, x2 = forward ? b.x : b.x + W;
+      const y1 = a.y + H / 2, y2 = b.y + H / 2, mx = (x1 + x2) / 2;
+      d = `M${x1},${y1} C${mx},${y1} ${mx},${y2} ${x2},${y2}`; lx = mx; ly = (y1 + y2) / 2 - 4;
+    }
+    e.path = el('path', { d, class: 'edge', 'marker-end': 'url(#arrow)' }, edgeLayer);
+    if (e.label) { e.text = el('text', { x: lx, y: ly, class: 'edge-label', 'text-anchor': 'middle' }, labelLayer); e.text.textContent = e.label; }
+  });
+  const defs = el('defs', {}, svg);
+  const marker = el('marker', { id: 'arrow', viewBox: '0 0 10 10', refX: 9, refY: 5, markerWidth: 6, markerHeight: 6, orient: 'auto-start-reverse' }, defs);
+  el('path', { d: 'M0,0L10,5L0,10z', fill: 'var(--line)' }, marker);
+
+  A.nodes.forEach(n => {
+    const p = pos[n.id];
+    const g = el('g', { class: 'node', transform: `translate(${p.x},${p.y})`, tabindex: 0, role: 'button', 'aria-label': n.label }, nodeLayer);
+    el('rect', { class: 'box', width: W, height: H, rx: 10 }, g);
+    el('rect', { width: 4, height: H - 16, x: 0, y: 8, rx: 2, fill: color(n) }, g);
+    const t = el('text', { x: 14, y: 22, class: 'title' }, g); t.textContent = n.label;
+    const k = el('text', { x: 14, y: 39, class: 'kind' }, g); k.textContent = n.kind + (n.port ? ` · :${n.port}` : '');
+    n.badge = el('g', { visibility: 'hidden' }, g);
+    el('circle', { cx: W - 4, cy: 4, r: 10, fill: 'var(--hl)' }, n.badge);
+    n.badgeText = el('text', { x: W - 4, y: 4, dy: '0.35em', 'text-anchor': 'middle', class: 'badge' }, n.badge);
+    n.g = g;
+    g.addEventListener('click', () => go({ node: n.id }));
+    g.addEventListener('keydown', ev => { if (ev.key === 'Enter') go({ node: n.id }); });
+  });
+
+  // Flow buttons and group legend.
+  const flowsNav = $('#flows');
+  A.flows.forEach(f => {
+    const b = document.createElement('button');
+    b.className = 'flow-btn'; b.dataset.flow = f.id;
+    b.innerHTML = `<span class="dot" style="background:${A.groups[f.group]?.color}"></span>${esc(f.title)}`;
+    b.addEventListener('click', () => go({ flow: f.id, step: 0 }));
+    flowsNav.appendChild(b);
+  });
+
+  function highlight(ids) {
+    const set = new Set(ids);
+    svg.classList.toggle('dim', set.size > 0);
+    A.nodes.forEach(n => n.g.classList.toggle('on', set.has(n.id)));
+    edges.forEach(e => {
+      const on = set.has(e.from) && set.has(e.to);
+      e.path.classList.toggle('on', on); e.text?.classList.toggle('on', on);
+    });
+  }
+
+  function applyFilters() {
+    A.nodes.forEach(n => { n.g.style.display = hidden.has(n.group) ? 'none' : ''; });
+    edges.forEach(e => {
+      const off = hidden.has(byId[e.from].group) || hidden.has(byId[e.to].group);
+      e.path.style.display = off ? 'none' : ''; if (e.text) e.text.style.display = off ? 'none' : '';
+    });
+  }
+
+  function legend() {
+    return `<div class="legend">${Object.entries(A.groups).map(([k, g]) =>
+      `<button data-group="${k}" class="${hidden.has(k) ? 'off' : ''}"><span class="dot" style="background:${g.color}"></span>${esc(g.label)}</button>`).join('')}</div>`;
+  }
+
+  function renderHome() {
+    highlight([]);
+    panel.innerHTML = `<span class="eyebrow">Vue d'ensemble</span><h2>${esc(A.title)}</h2>
+      <p>${A.nodes.length} composants, ${edges.length} liens, ${A.flows.length} parcours guidés. Trois chaînes partagent la même plateforme : le temps réel, l'analytique dbt et le Gold ML sur l'historique DMA.</p>
+      <h3>Familles</h3>${legend()}
+      <h3>Parcours</h3><ul class="plain">${A.flows.map(f => `<li><button class="link" data-flow="${f.id}">${esc(f.title)}</button><div class="hint">${esc(f.summary)}</div></li>`).join('')}</ul>
+      <h3>Navigation</h3><p class="hint">Cliquer un composant : son rôle, ses fichiers, ce qui l'alimente et ce qu'il alimente.<br>Dans un parcours : <kbd>←</kbd> <kbd>→</kbd> pour avancer, <kbd>Espace</kbd> pour la lecture automatique, <kbd>Échap</kbd> pour revenir ici.</p>`;
+  }
+
+  function renderNode(id) {
+    const n = byId[id]; if (!n) return renderHome();
+    const ins = edges.filter(e => e.to === id), outs = edges.filter(e => e.from === id);
+    highlight([id, ...ins.map(e => e.from), ...outs.map(e => e.to)]);
+    const list = (arr, key) => arr.length ? `<ul class="plain">${arr.map(e => `<li><button class="link" data-node="${e[key]}">${esc(byId[e[key]].label)}</button>${e.label ? ` <span class="hint">· ${esc(e.label)}</span>` : ''}</li>`).join('')}</ul>` : '<p class="hint">—</p>';
+    const inFlows = A.flows.filter(f => f.steps.some(s => s.nodes.includes(id)));
+    panel.innerHTML = `<span class="eyebrow"><span class="dot" style="background:${color(n)}"></span> ${esc(A.groups[n.group].label)} · ${esc(n.kind)}${n.port ? ` · port ${n.port}` : ''}</span>
+      <h2>${esc(n.label)}</h2><p>${esc(n.role)}</p>
+      ${n.details ? `<ul>${n.details.map(d => `<li>${esc(d)}</li>`).join('')}</ul>` : ''}
+      <h3>Reçoit de</h3>${list(ins, 'from')}<h3>Alimente</h3>${list(outs, 'to')}
+      ${inFlows.length ? `<h3>Apparaît dans</h3><ul class="plain">${inFlows.map(f => `<li><button class="link" data-flow="${f.id}" data-step="${f.steps.findIndex(s => s.nodes.includes(id))}">${esc(f.title)}</button></li>`).join('')}</ul>` : ''}
+      ${n.files ? `<h3>Code</h3><div class="files">${n.files.map(fileLink).join('')}</div>` : ''}
+      <p><button class="btn" data-home>← Vue d'ensemble</button></p>`;
+  }
+
+  function renderFlow(fid, step) {
+    const f = A.flows.find(x => x.id === fid); if (!f) return renderHome();
+    step = Math.max(0, Math.min(f.steps.length - 1, step));
+    state.step = step;
+    const s = f.steps[step];
+    highlight(s.nodes);
+    A.nodes.forEach(n => n.badge.setAttribute('visibility', 'hidden'));
+    s.nodes.forEach(id => { const n = byId[id]; n.badgeText.textContent = step + 1; n.badge.setAttribute('visibility', 'visible'); });
+    panel.innerHTML = `<span class="eyebrow"><span class="dot" style="background:${A.groups[f.group].color}"></span> Parcours</span>
+      <h2>${esc(f.title)}</h2><p class="hint">${esc(f.summary)}</p>
+      <div class="nav"><button class="btn" data-prev aria-label="Étape précédente">←</button><button class="btn" data-next aria-label="Étape suivante">→</button>
+        <button class="btn" data-play>${timer ? '❚❚ Pause' : '▶ Lecture'}</button><span class="count">${step + 1} / ${f.steps.length}</span></div>
+      <ol class="steps">${f.steps.map((x, i) => `<li data-step="${i}" class="${i === step ? 'current' : ''}"><b>${esc(x.title)}</b><p>${esc(x.text)}</p>
+        ${x.files ? `<div class="files">${x.files.map(fileLink).join('')}</div>` : ''}</li>`).join('')}</ol>
+      <p><button class="btn" data-home>← Vue d'ensemble</button></p>`;
+    panel.querySelector('li.current')?.scrollIntoView({ block: 'nearest' });
+    byId[s.nodes[0]]?.g.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+  }
+
+  function render() {
+    document.querySelectorAll('.flow-btn').forEach(b => b.classList.toggle('active', b.dataset.flow === state.flow));
+    if (!state.flow) A.nodes.forEach(n => n.badge.setAttribute('visibility', 'hidden'));
+    if (state.flow) renderFlow(state.flow, state.step);
+    else if (state.node) renderNode(state.node);
+    else renderHome();
+  }
+
+  function go(next) {
+    if (!('flow' in next) || next.flow !== state.flow) stop();
+    state = { flow: next.flow ?? null, step: next.step ?? 0, node: next.node ?? null };
+    const hash = state.flow ? `flow=${state.flow}&step=${state.step + 1}` : state.node ? `node=${state.node}` : '';
+    history.replaceState(null, '', hash ? `#${hash}` : location.pathname);
+    render();
+  }
+  const move = d => { if (state.flow) go({ flow: state.flow, step: state.step + d }); };
+  function stop() { clearInterval(timer); timer = null; }
+  function play() {
+    if (timer) { stop(); render(); return; }
+    const f = A.flows.find(x => x.id === state.flow);
+    timer = setInterval(() => { if (state.step >= f.steps.length - 1) { stop(); render(); } else { state.step++; render(); } }, 4000);
+    render();
+  }
+
+  panel.addEventListener('click', ev => {
+    const t = ev.target.closest('button, li[data-step]'); if (!t) return;
+    if (t.dataset.group) { hidden.has(t.dataset.group) ? hidden.delete(t.dataset.group) : hidden.add(t.dataset.group); applyFilters(); render(); }
+    else if (t.dataset.flow) go({ flow: t.dataset.flow, step: Number(t.dataset.step || 0) });
+    else if (t.dataset.node) go({ node: t.dataset.node });
+    else if ('home' in t.dataset) go({});
+    else if ('prev' in t.dataset) move(-1);
+    else if ('next' in t.dataset) move(1);
+    else if ('play' in t.dataset) play();
+    else if (t.dataset.step != null && state.flow) go({ flow: state.flow, step: Number(t.dataset.step) });
+  });
+
+  document.addEventListener('keydown', ev => {
+    if (ev.target.matches('input')) return;
+    if (ev.key === 'ArrowRight') move(1);
+    else if (ev.key === 'ArrowLeft') move(-1);
+    else if (ev.key === 'Escape') go({});
+    else if (ev.key === ' ' && state.flow) { ev.preventDefault(); play(); }
+  });
+
+  $('#search').addEventListener('input', ev => {
+    const q = ev.target.value.trim().toLowerCase();
+    if (!q) return render();
+    const hits = A.nodes.filter(n => [n.label, n.kind, n.role, ...(n.details || []), ...(n.files || [])].join(' ').toLowerCase().includes(q));
+    highlight(hits.map(n => n.id));
+    panel.innerHTML = `<span class="eyebrow">Recherche</span><h2>« ${esc(q)} »</h2>${hits.length
+      ? `<ul class="plain">${hits.map(n => `<li><button class="link" data-node="${n.id}">${esc(n.label)}</button> <span class="hint">· ${esc(n.kind)}</span></li>`).join('')}</ul>`
+      : '<p class="hint">Aucun composant.</p>'}`;
+  });
+
+  const theme = localStorage.getItem('arch-theme') || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+  document.documentElement.dataset.theme = theme;
+  $('#theme').addEventListener('click', () => {
+    const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+    document.documentElement.dataset.theme = next; localStorage.setItem('arch-theme', next);
+  });
+
+  const params = new URLSearchParams(location.hash.slice(1));
+  go({ flow: params.get('flow') || undefined, step: Math.max(0, Number(params.get('step') || 1) - 1), node: params.get('node') || undefined });
+})();
+</script>
+</body>
+</html>
