@@ -34,13 +34,24 @@ export function Explanation({ title, measure, raw, alertHours, weatherHours, emp
               {meta?.weather && <span className="weather-mark" aria-label="variable météo">☁︎</span>}
               {meta?.label ?? f.feature}
             </span>
-            <span className="feature-value">{fmtDecimal(f.value)}{meta?.unit ? ` ${meta.unit}` : ''}</span>
+            <span className="feature-value">{featureValue(f.value, meta?.unit)}</span>
             <span className="bar-track"><span className="bar" style={{ width: `${(f.weight / max) * 100}%` }} /></span>
           </li>;
         })}
       </ul>
     </>}
   </section>;
+}
+
+/** A feature value with its unit; durations in seconds read as minutes, hours or days. */
+export function featureValue(value: number | null, unit: string | undefined): string {
+  if (value == null) return '—';
+  if (unit === 's') {
+    if (value >= 86400) return `${fmtDecimal(value / 86400)} j`;
+    if (value >= 3600) return `${fmtDecimal(value / 3600)} h`;
+    if (value >= 60) return `${fmtDecimal(value / 60)} min`;
+  }
+  return `${fmtDecimal(value)}${unit ? ` ${unit}` : ''}`;
 }
 
 /** "2 h sur 5 expliquées par le gros temps", or nothing without alert. */

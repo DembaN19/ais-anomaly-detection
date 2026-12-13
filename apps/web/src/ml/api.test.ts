@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { alertDays, parseTopFeatures } from './api';
+import { featureValue } from './components/Explanation';
 
 describe('parseTopFeatures', () => {
   it.each([
@@ -43,5 +44,18 @@ describe('alertDays', () => {
     const [day] = alertDays(scores);
     // Then its alerts are unexplained and its weather is unknown
     expect(day).toMatchObject({ unexplained: 2, weather: 0, roughHours: null });
+  });
+});
+
+describe('featureValue', () => {
+  it.each([
+    [1181167, 's', '13,7 j'],
+    [7200, 's', '2 h'],
+    [90, 's', '1,5 min'],
+    [12, 's', '12 s'],
+    [3.4, '°', '3,4 °'],
+    [null, 'nd', '—'],
+  ])('given %s %s, when formatted, then it reads %s', (value, unit, expected) => {
+    expect(featureValue(value, unit)).toBe(expected);
   });
 });

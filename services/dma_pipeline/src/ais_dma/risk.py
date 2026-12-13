@@ -16,7 +16,12 @@ from typing import Any
 import pyarrow as pa
 import sqlalchemy as sa
 
-PROFILE_VERSION = "2"  # 2: weather context of the alerts, sequence explanation
+from services.dma_pipeline.src.ais_dma.ml.weather_context import leading_feature
+
+# 2: weather context of the alerts, sequence explanation; 3: alerts led by the AIS data quality
+PROFILE_VERSION = "3"
+# Features that describe the quality of the AIS messages rather than the vessel's behaviour.
+AIS_QUALITY_FEATURES = frozenset({"quality_flag_rate"})
 
 PROFILE_SCHEMA = pa.schema(
     [
@@ -35,6 +40,7 @@ PROFILE_SCHEMA = pa.schema(
         ("rough_weather_hours", pa.int64()),
         ("wind_gusts_max_ms", pa.float64()),
         ("wave_height_max_m", pa.float64()),
+        ("ais_quality_driven", pa.bool_()),
         ("dark_events", pa.int64()),
         ("dark_hours_total", pa.float64()),
         ("spoofing_position_jumps", pa.int64()),
@@ -106,7 +112,8 @@ def _blank(mmsi: int, start: date, end: date) -> dict[str, Any]:
     counters = [f.name for f in PROFILE_SCHEMA if pa.types.is_int64(f.type) and f.name != "mmsi"]
     row.update(dict.fromkeys(counters, 0))
     row.update(mmsi=mmsi, window_start=start, window_end=end, profile_version=PROFILE_VERSION,
-               russia_regime_designation=False, dark_hours_total=0.0)  # fmt: skip
+               russia_regime_designation=False, ais_quality_driven=False,
+               dark_hours_total=0.0)  # fmt: skip
     return row
 
 
@@ -139,6 +146,30 @@ def _add_scores(p: dict, row: dict) -> None:
     p["rough_weather_hours"] += row.get("rough_weather_hours") or 0
     for name in ("wind_gusts_max_ms", "wave_height_max_m"):
         p[name] = _max(p[name], row.get(name))
+
+
+def _ais_quality_driven(p: dict) -> bool:
+    """Whether the ML alerts of a vessel come from its AIS data quality, not its behaviour.
+
+    True when at least one model alerted and every model that did is led, at its worst hour, by
+    a data-quality feature (e.g. all its messages flagged as invalid). The alerts stay counted:
+    they are only sorted apart from the behavioural ones.
+
+    Args:
+        p: A finished profile row.
+
+    Returns:
+        True for a vessel whose alerts are a data-quality matter.
+    """
+    explanations = [
+        p[top]
+        for hours, top in (("anomaly_iforest_alert_hours", "anomaly_top_features"),
+                           ("anomaly_sequence_alert_hours", "anomaly_sequence_top_features"))
+        if p[hours] > 0
+    ]  # fmt: skip
+    return bool(explanations) and all(
+        leading_feature(text) in AIS_QUALITY_FEATURES for text in explanations
+    )
 
 
 def _add_behaviour(profiles: dict, inputs: dict, new: Any) -> None:
@@ -210,6 +241,8 @@ def build_profiles(inputs: dict[str, list[dict]], start: date, end: date) -> pa.
 
     _add_behaviour(profiles, inputs, new)
     _add_matches(profiles, inputs, new)
+    for p in profiles.values():
+        p["ais_quality_driven"] = _ais_quality_driven(p)
     return pa.Table.from_pylist([profiles[m] for m in sorted(profiles)], schema=PROFILE_SCHEMA)
 
 

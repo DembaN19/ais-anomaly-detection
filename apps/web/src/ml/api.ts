@@ -1,4 +1,4 @@
-import type { DailyScore, FeatureExplanation, KpiDaily, KpiSanctions, MlStatus, VesselDetail, VesselOrder, VesselProfile } from './types';
+import type { CategoryCounts, DailyScore, FeatureExplanation, KpiDaily, KpiSanctions, MlStatus, VesselCategory, VesselDetail, VesselOrder, VesselProfile } from './types';
 
 const API_URL = import.meta.env.VITE_API_URL ?? 'http://localhost:8000';
 
@@ -20,17 +20,19 @@ export type GoldMlData = {
   daily: KpiDaily[];
   sanctions: KpiSanctions[];
   vessels: VesselProfile[];
+  counts: CategoryCounts;
 };
 
 /** Overview of the tab, fetched in parallel. */
-export async function getGoldMl(order: VesselOrder, days: number): Promise<GoldMlData> {
-  const [status, daily, sanctions, vessels] = await Promise.all([
+export async function getGoldMl(order: VesselOrder, days: number, category: VesselCategory): Promise<GoldMlData> {
+  const [status, daily, sanctions, { items: vessels, counts }] = await Promise.all([
     get<MlStatus>('/status'),
     get<{ items: KpiDaily[] }>(`/kpi/daily?days=${days}`).then(b => b.items),
     get<{ items: KpiSanctions[] }>('/kpi/sanctions').then(b => b.items),
-    get<{ items: VesselProfile[] }>(`/vessels?order=${order}&limit=100`).then(b => b.items),
+    get<{ items: VesselProfile[]; counts?: CategoryCounts }>(`/vessels?order=${order}&category=${category}&limit=100`)
+      .then(b => ({ items: b.items, counts: b.counts ?? {} })),
   ]);
-  return { status, daily, sanctions, vessels };
+  return { status, daily, sanctions, vessels, counts };
 }
 
 export const getVesselDetail = (mmsi: number) => get<VesselDetail>(`/vessels/${mmsi}`);

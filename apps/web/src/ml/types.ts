@@ -56,6 +56,8 @@ export type VesselProfile = {
   rough_weather_hours?: number | null;
   wind_gusts_max_ms?: number | null;
   wave_height_max_m?: number | null;
+  /** True when every model that alerted is led by the AIS data quality, not the behaviour. */
+  ais_quality_driven?: boolean | null;
   dark_events: number;
   dark_hours_total: number;
   spoofing_position_jumps: number;
@@ -126,6 +128,14 @@ export const VESSEL_ORDERS = {
   sanction: 'Correspondances de sanctions',
 } as const;
 export type VesselOrder = keyof typeof VESSEL_ORDERS;
+
+/** Flagged vessels are listed apart when their ML alerts come from the AIS data quality. */
+export const VESSEL_CATEGORIES = {
+  behaviour: 'Comportement',
+  ais_quality: 'Qualité des données AIS',
+} as const;
+export type VesselCategory = keyof typeof VESSEL_CATEGORIES;
+export type CategoryCounts = Partial<Record<VesselCategory, number>>;
 
 export const NATURE_LABELS: Record<KpiSanctions['nature'], string> = {
   sanction: 'Sanction (autorité)',

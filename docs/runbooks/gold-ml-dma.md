@@ -37,7 +37,12 @@ Météo : Open-Meteo (CC BY 4.0), servi par une instance auto-hébergée (voir M
    SHAP pour la forêt, erreur de reconstruction pour la séquence) avec leur valeur, et un
    graphique des heures d'alerte par jour (non expliquées / expliquées par la météo) avec les
    heures de gros temps, les rafales et les vagues maximales rencontrées (tableau en dessous).
-   Ces colonnes viennent du profil version 2 : relancer `risk-profile` après une mise à jour.
+   La liste a deux onglets (`category=behaviour|ais_quality`) : **Comportement**, et **Qualité
+   des données AIS** pour les navires dont chaque modèle en alerte est mené, à son heure la plus
+   haute, par la part de messages douteux (`ais_quality_driven`). Ces derniers alertent souvent
+   toutes les heures : c'est un émetteur ou une saisie à corriger, pas un comportement. Leurs
+   alertes restent comptées partout, elles sont seulement rangées à part.
+   Ces colonnes viennent du profil version 3 : relancer `risk-profile` après une mise à jour.
 
 ## Ce qui est livré
 
