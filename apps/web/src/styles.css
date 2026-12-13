@@ -123,3 +123,6 @@ main{position:relative;min-height:0}.map{position:absolute;inset:0}.vessel-marke
 .muted{color:var(--muted)}
 .scroll.tall{max-height:560px}
 .data-table tr.selected-row td{background:color-mix(in srgb,var(--series-1) 8%,transparent)}
+.segmented{display:flex;flex-wrap:wrap;gap:6px;margin:10px 0 6px}
+.segmented .count{color:var(--ink-2);font-weight:400;font-variant-numeric:tabular-nums}
+.notice.quality{border-color:var(--border);border-left:4px solid var(--status-serious)}

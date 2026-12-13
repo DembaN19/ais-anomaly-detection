@@ -36,6 +36,24 @@ VESSEL_ORDERS = {
     "sanction": "sanction_matches desc, coalesce(sanction_best_confidence, 0) desc",
 }
 
+# Vessel categories: alerts led by the AIS data quality (e.g. every message flagged invalid) are
+# listed apart from the behavioural ones, never dropped. Profiles built before have none.
+QUALITY = "coalesce(ais_quality_driven, false)"
+VESSEL_CATEGORIES = {
+    "behaviour": f"not {QUALITY}",
+    "ais_quality": QUALITY,
+    "all": "true",
+}
+FLAGGED = (
+    "anomaly_iforest_alert_hours + anomaly_sequence_alert_hours + dark_events "
+    "+ sts_candidates + identity_events + sanction_matches + third_party_flags > 0"
+)
+CATEGORY_COUNTS_SQL = f"""
+select count(*) filter (where not {QUALITY}) as behaviour,
+       count(*) filter (where {QUALITY}) as ais_quality
+from {{s}}.vessel_risk_profile where {FLAGGED}
+"""
+
 STATUS_SQL = """
 select count(*) as days_total,
        count(*) filter (where load_status = 'ok') as days_complete,
@@ -82,16 +100,11 @@ order by day
 """
 
 
-def _vessels_sql(order: str, flagged_only: bool) -> str:
-    """Vessel list query for a whitelisted order."""
-    where = ""
-    if flagged_only:
-        where = (
-            "where anomaly_iforest_alert_hours + anomaly_sequence_alert_hours + dark_events "
-            "+ sts_candidates + identity_events + sanction_matches + third_party_flags > 0"
-        )
+def _vessels_sql(order: str, flagged_only: bool, category: str = "all") -> str:
+    """Vessel list query for a whitelisted order and category."""
+    where = [VESSEL_CATEGORIES[category]] + ([FLAGGED] if flagged_only else [])
     return (
-        f"select * from {{s}}.vessel_risk_profile {where} "
+        f"select * from {{s}}.vessel_risk_profile where {' and '.join(where)} "
         f"order by {VESSEL_ORDERS[order]}, mmsi limit :limit offset :offset"
     )
 
@@ -146,14 +159,27 @@ def build_gold_ml_router(get_session: Callable[[], AsyncIterator[AsyncSession]])
     async def vessels(
         order: str = Query("anomaly", pattern="^(" + "|".join(VESSEL_ORDERS) + ")$"),
         flagged_only: bool = True,
+        category: str = Query("all", pattern="^(" + "|".join(VESSEL_CATEGORIES) + ")$"),
         limit: int = Query(100, ge=1, le=1000),
         offset: int = Query(0, ge=0),
         session: AsyncSession = Depends(get_session),
     ) -> dict[str, Any]:
-        """Per-vessel profiles (separate dimensions), sorted by one dimension."""
-        sql = _vessels_sql(order, flagged_only)
+        """Per-vessel profiles (separate dimensions), sorted by one dimension.
+
+        ``category`` keeps the behavioural alerts or those led by the AIS data quality; the
+        answer counts the flagged vessels of each category.
+        """
+        sql = _vessels_sql(order, flagged_only, category)
         items = await fetch(session, sql, {"limit": limit, "offset": offset})
-        return {"items": items, "order": order, "limit": limit, "offset": offset}
+        counts = await fetch(session, CATEGORY_COUNTS_SQL, {})
+        return {
+            "items": items,
+            "order": order,
+            "category": category,
+            "counts": counts[0] if counts else {},
+            "limit": limit,
+            "offset": offset,
+        }
 
     @router.get("/vessels/{mmsi}")
     async def vessel(

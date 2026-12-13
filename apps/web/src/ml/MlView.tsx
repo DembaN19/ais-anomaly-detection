@@ -4,7 +4,7 @@ import { fmtCount, fmtDecimal, fmtPercent } from '../analytics/format';
 import { GoldMlUnavailable, alertDays, getGoldMl, getVesselDetail, type GoldMlData } from './api';
 import { AlertHoursChart } from './components/AlertHoursChart';
 import { Explanation } from './components/Explanation';
-import { NATURE_LABELS, VESSEL_ORDERS, type KpiDaily, type VesselDetail, type VesselOrder, type VesselProfile } from './types';
+import { NATURE_LABELS, VESSEL_CATEGORIES, VESSEL_ORDERS, type CategoryCounts, type KpiDaily, type VesselCategory, type VesselDetail, type VesselOrder, type VesselProfile } from './types';
 
 const PERIODS = [7, 30, 90];
 
@@ -17,15 +17,16 @@ type Props = { onSelectVessel: (mmsi: number) => void };
 export function MlView({ onSelectVessel }: Props) {
   const [order, setOrder] = useState<VesselOrder>('unexplained');
   const [days, setDays] = useState(30);
+  const [category, setCategory] = useState<VesselCategory>('behaviour');
   const [data, setData] = useState<GoldMlData | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [selected, setSelected] = useState<number | null>(null);
 
   const load = useCallback(() => {
-    getGoldMl(order, days)
+    getGoldMl(order, days, category)
       .then(result => { setData(result); setError(null); })
       .catch(err => setError(err instanceof GoldMlUnavailable ? err.message : `Erreur de chargement : ${err.message}`));
-  }, [order, days]);
+  }, [order, days, category]);
 
   useEffect(() => { load(); }, [load]);
 
@@ -97,7 +98,8 @@ export function MlView({ onSelectVessel }: Props) {
 
       <article className="panel-card wide">
         <h2>Navires signalés — {VESSEL_ORDERS[order]}</h2>
-        <p className="sub">Une colonne par dimension · cliquer une ligne pour les preuves</p>
+        <CategoryTabs value={category} counts={data.counts} onChange={c => { setCategory(c); setSelected(null); }} />
+        <p className="sub">{CATEGORY_HINTS[category]} · une colonne par dimension · cliquer une ligne pour les preuves</p>
         <div className="scroll tall"><VesselTable rows={data.vessels} selected={selected} onOpen={setSelected} /></div>
       </article>
 
@@ -106,6 +108,21 @@ export function MlView({ onSelectVessel }: Props) {
       </article>}
     </div>}
   </section>;
+}
+
+const CATEGORY_HINTS: Record<VesselCategory, string> = {
+  behaviour: 'Alertes portées par le comportement du navire (vitesse, cap, coupures, trajectoire)',
+  ais_quality: "Alertes portées par la qualité des messages AIS (messages invalides en continu) : un problème d'émetteur ou de saisie à corriger, pas un comportement",
+};
+
+/** Behaviour / AIS data quality switch, each with its count of flagged vessels. */
+function CategoryTabs({ value, counts, onChange }: { value: VesselCategory; counts: CategoryCounts; onChange: (c: VesselCategory) => void }) {
+  return <div className="segmented" role="tablist" aria-label="Catégorie d'alerte">
+    {(Object.keys(VESSEL_CATEGORIES) as VesselCategory[]).map(key =>
+      <button key={key} role="tab" aria-selected={key === value} className={key === value ? 'chip active' : 'chip'} onClick={() => onChange(key)}>
+        {VESSEL_CATEGORIES[key]}{counts[key] != null && <span className="count"> {fmtCount(counts[key])}</span>}
+      </button>)}
+  </div>;
 }
 
 function VesselTable({ rows, selected, onOpen }: { rows: VesselProfile[]; selected: number | null; onOpen: (mmsi: number) => void }) {
@@ -186,6 +203,10 @@ function VesselEvidence({ mmsi, onClose, onShowOnMap }: { mmsi: number; onClose:
     <p className="sub"><button className="link" onClick={() => onShowOnMap(mmsi)}>Voir sur la carte (temps réel)</button></p>
     {error && <div className="notice">{error}</div>}
     {detail && <>
+      {detail.profile.ais_quality_driven && <div className="notice quality" role="note">
+        <strong>Qualité des données AIS.</strong> Les alertes de ce navire viennent d'abord de messages AIS invalides
+        (part de messages douteux en tête de l'explication) : c'est un signal sur l'émetteur ou la saisie, pas sur le comportement.
+      </div>}
       <VesselSummary profile={detail.profile} />
       <div className="explain-grid">
         <Explanation title="Isolation Forest" measure="contribution SHAP" raw={detail.profile.anomaly_top_features}

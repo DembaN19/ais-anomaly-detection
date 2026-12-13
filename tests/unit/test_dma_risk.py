@@ -129,6 +129,39 @@ def test_profile_reads_scores_loaded_before_the_weather_context():
     assert p["anomaly_iforest_weather_explained_hours"] == 0 and p["wind_gusts_max_ms"] is None
 
 
+def _top(feature: str) -> str:
+    return f'[{{"feature": "{feature}", "value": 1.0, "error": 0.9}}]'
+
+
+@pytest.mark.parametrize(
+    ("forest", "sequence", "expected"),
+    [
+        (_top("quality_flag_rate"), _top("quality_flag_rate"), True),
+        (None, _top("quality_flag_rate"), True),
+        (_top("sog_max"), _top("quality_flag_rate"), False),
+        (None, _top("heading_cog_diff_mean"), False),
+        (None, None, False),
+    ],
+    ids=["both-quality", "sequence-only-quality", "forest-behaviour", "behaviour", "no-alert"],
+)
+def test_alerts_led_by_the_ais_data_quality_are_set_apart(
+    forest: str | None, sequence: str | None, expected: bool
+) -> None:
+    # Given a vessel-day where each model alerts when it has an explanation
+    scores = [
+        _scores(1, DAY, iforest_max_score=0.7, iforest_alert_hours=int(forest is not None),
+                iforest_top_features=forest, sequence_max_score=0.1,
+                sequence_alert_hours=24 * int(sequence is not None),
+                sequence_top_features=sequence)
+    ]  # fmt: skip
+    # When the profile is built
+    (p,) = risk.build_profiles(_inputs(scores), DAY, DAY).to_pylist()
+    # Then the vessel is a data-quality case only if every alerting model is led by quality
+    assert p["ais_quality_driven"] is expected
+    # And its alerts are still counted
+    assert p["anomaly_sequence_alert_hours"] == 24 * int(sequence is not None)
+
+
 @pytest.mark.parametrize(
     ("forest", "explained", "unexplained_vessels"),
     [(3, 3, 0), (3, 1, 1), (0, 0, 0)],

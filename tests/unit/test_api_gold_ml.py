@@ -68,7 +68,8 @@ def test_vessels_are_sorted_by_a_whitelisted_dimension(session, client):
         {"mmsi": 1, "dark_events": 3}
     ]
     sql, params = session.calls[0]
-    assert "order by dark_hours_total desc" in sql and "where anomaly_iforest_alert_hours" in sql
+    assert "order by dark_hours_total desc" in sql
+    assert "and anomaly_iforest_alert_hours + anomaly_sequence_alert_hours" in sql
     assert params == {"limit": 5, "offset": 0}
 
 
@@ -83,6 +84,36 @@ def test_vessels_can_be_sorted_by_the_alerts_the_weather_does_not_explain(sessio
     sql, _ = session.calls[0]
     assert "- coalesce(anomaly_iforest_weather_explained_hours, 0)" in sql
     assert "- coalesce(anomaly_sequence_weather_explained_hours, 0) desc" in sql
+
+
+@pytest.mark.parametrize(
+    ("category", "condition"),
+    [
+        ("behaviour", "where not coalesce(ais_quality_driven, false) and"),
+        ("ais_quality", "where coalesce(ais_quality_driven, false) and"),
+        ("all", "where true and"),
+    ],
+)
+def test_vessels_are_listed_by_category_with_the_count_of_each(
+    session, client, category: str, condition: str
+) -> None:
+    # Given profiles in the ml schema
+    session.tables["vessel_risk_profile"] = [{"mmsi": 3, "behaviour": 5, "ais_quality": 2}]
+
+    # When listing one category
+    body = client.get(f"/api/v1/ml/vessels?category={category}").json()
+
+    # Then the list keeps that category and the answer counts both
+    list_sql, _ = session.calls[0]
+    counts_sql, _ = session.calls[1]
+    assert condition in list_sql and body["category"] == category
+    assert "count(*) filter (where coalesce(ais_quality_driven, false))" in counts_sql
+    assert (body["counts"]["behaviour"], body["counts"]["ais_quality"]) == (5, 2)
+
+
+def test_an_unknown_category_is_rejected_before_any_query(session, client):
+    response = client.get("/api/v1/ml/vessels?category=1;drop")
+    assert response.status_code == 422 and session.calls == []
 
 
 def test_an_unknown_order_is_rejected_before_any_query(session, client):
