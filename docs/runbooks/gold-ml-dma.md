@@ -31,6 +31,13 @@ Météo : Open-Meteo (CC BY 4.0), servi par une instance auto-hébergée (voir M
 6. **Quotidien** : dans Airflow, activer `ais_dma_daily` (créé en pause) une fois le backfill fini.
 7. **Résultats** : onglet « Gold ML » de `http://localhost:5173/#gold-ml`, API
    `http://localhost:8000/api/v1/ml/...`, fichiers dans MinIO (`http://localhost:9001`, bucket `ais`).
+   Les navires sont triés par défaut par heures d'alerte **non expliquées par la météo**
+   (`order=unexplained`) ; la colonne « Météo » donne les heures expliquées sur le total. La fiche
+   d'un navire montre, pour chaque modèle, les variables qui le rendent inhabituel (contribution
+   SHAP pour la forêt, erreur de reconstruction pour la séquence) avec leur valeur, et un
+   graphique des heures d'alerte par jour (non expliquées / expliquées par la météo) avec les
+   heures de gros temps, les rafales et les vagues maximales rencontrées (tableau en dessous).
+   Ces colonnes viennent du profil version 2 : relancer `risk-profile` après une mise à jour.
 
 ## Ce qui est livré
 
@@ -205,6 +212,7 @@ Entraînement (DAG manuel `ais_ml_training`, ou CLI) — il ne change **jamais**
 quotidien utilise :
 
 ```bash
+cli evaluate-models --zone danish_waters                          # quel modèle ? (DAG ais_ml_model_selection)
 cli train-iforest  --zone danish_waters --version if-2026-12-06   # AIS seul
 cli train-sequence --zone danish_waters --version seq-2026-12-06 --arch lstm   # ou attention
 cli models --zone danish_waters
@@ -226,13 +234,88 @@ cli models --zone danish_waters
   (`iforest_weather_explained_hours` par navire et par jour). La destination déclarée n'est pas
   encore prise en compte (absente de Gold).
 - Séquences : fenêtres de 24 h se terminant à l'heure notée (jamais d'heure future), heures
-  absentes masquées ; LSTM-AE ou encodeur à attention. Le modèle reçoit l'AIS et la météo mais
-  ne reconstruit (et ne note) que l'AIS : il apprend le comportement normal compte tenu de la
-  météo. Il est comparé au même modèle sans météo, sur les mêmes fenêtres et les mêmes cibles
-  (`metrics.ais_only`, `test_alert_jaccard`, `weather_context_error_reduction` : baisse
-  relative de l'erreur de validation apportée par le contexte météo).
+  absentes masquées ; LSTM-AE ou encodeur à attention, sur les variables AIS seules. Chaque
+  alerte est expliquée par les 3 variables de sa dernière heure les plus mal reconstruites
+  (`sequence_top_features`), puis croisée avec la météo comme celles de l'Isolation Forest :
+  menée par une manœuvre par gros temps, elle est marquée `sequence_weather_explained`
+  (`sequence_weather_explained_hours` par navire et par jour). La météo en entrée du modèle
+  (version `v2`, `--weather-input` pour comparer) donnait une erreur plus haute que l'AIS seul.
+- Fenêtres d'entraînement : les fins de fenêtre (500 par jour) sont tirées d'abord, puis seules
+  leurs fenêtres sont construites (quelques minutes, contre 1 h 30 quand toutes les fenêtres du
+  jour étaient construites puis tirées).
 - **Aucune vérité terrain** : les métriques sont des stabilités, taux d'alerte et erreurs de
   reconstruction, jamais une précision. Un score élevé signifie « inhabituel », pas « illicite ».
+
+### Régler et choisir un modèle sans vérité terrain (`evaluate-models`)
+
+Quatre familles sont réglées puis comparées sur les **mêmes fenêtres** des périodes
+d'entraînement et de validation (200 fenêtres par jour) ; la période de test n'est jamais lue
+(elle ne sert qu'au rapport du modèle retenu, par `train-*`) :
+
+| Famille | Entrées | Hyperparamètres essayés |
+|---|---|---|
+| `iforest` | AIS de l'heure | arbres 100/300, échantillon 256/512/1 024, variables 50/70/100 % |
+| `lstm` | AIS des 24 h | taille cachée 16/32/64, taux d'apprentissage 1e-3/3e-3 |
+| `lstm_weather` (multimodal) | AIS + météo des 24 h, AIS reconstruit | idem |
+| `attention` | AIS des 24 h | taille cachée 32/64, taux d'apprentissage 3e-4/1e-3 |
+
+Les réseaux utilisent Adam, l'écrêtage du gradient (norme 1) et l'arrêt anticipé (10 passes au
+plus, arrêt après 2 passes sans progrès sur les 10 % derniers jours d'entraînement, meilleurs
+poids gardés).
+
+1. **Validation croisée temporelle à fenêtre croissante** (4 plis) : la première moitié de la
+   période est toujours apprise, la seconde est coupée en blocs consécutifs ; chaque bloc est
+   évalué par un modèle appris sur tous les jours d'avant, jamais sur le passé (pas de plis
+   aléatoires : des heures voisines d'un même navire seraient des deux côtés).
+2. **Réglage par « successive halving »** : chaque configuration est essayée sur le dernier pli
+   (le plus de données, le plus proche de la production) ; les 2 meilleures de chaque famille
+   passent tous les plis ; la meilleure en moyenne représente sa famille.
+3. **Anomalies injectées** dans la dernière heure de 10 % des fenêtres du bloc, à hauteur du
+   99,5e centile des heures d'entraînement : pic de vitesse, saut de position, coupure AIS,
+   manœuvre brusque, et arrêt brutal en pleine route (normal pour une heure seule, anormal au
+   vu des heures d'avant : seul un modèle de séquences peut le voir). Par type et en moyenne :
+   AUC ROC, précision moyenne (AP) et rappel à 1 % de fausses alertes.
+4. **Météo** : au seuil de 1 % d'alertes, taux d'alerte par gros temps divisé par le taux par
+   temps calme, brut puis après le croisement (alertes expliquées par la météo mises de côté) ;
+   proche de 1, le modèle n'alerte pas sur les tempêtes. C'est la mesure qui départage le
+   multimodal et le croisement après coup.
+5. **Stabilité** : le dernier pli est réappris avec une autre graine ; corrélation de rang des
+   scores et recouvrement (Jaccard) du 1 % d'alertes.
+
+Règle de choix : parmi les meilleurs de chaque famille, les stables (Spearman ≥ 0,8) dont l'AP
+moyenne est à moins d'une erreur-type de la meilleure ; parmi eux, le plus simple (Isolation
+Forest, LSTM, LSTM multimodal, attention). Rapport : `ml_artifacts/<zone>/reports/model-selection/
+<date>.json` et MLflow (run `model-selection`). Puis entraîner la configuration retenue :
+
+```bash
+cli train-iforest  --zone danish_waters --version v3 --params '{"n_estimators": 100, "max_samples": 512, "max_features": 0.7}'
+cli train-sequence --zone danish_waters --version v4 --arch attention --hidden 64 --lr 0.001
+```
+
+**Résultat du 2026-12-13** (`danish_waters`, 4 plis de 2025-09-16 à 2026-05-31, 34
+configurations, 3 h 13 sur le Mac) — moyenne ± erreur-type sur les plis :
+
+| Meilleure configuration | AP | AUC | Rappel à 1 % | Arrêt brutal (AP) | Coupure AIS (AP) | Gros temps / calme, brut → croisé | Spearman / Jaccard top 1 % |
+|---|---|---|---|---|---|---|---|
+| `iforest` 100 arbres, 512, 70 % | 0,616 ± 0,009 | 0,926 | 0,56 | 0,02 | 0,49 | 1,32 → 1,13 | 0,98 / 0,84 |
+| `lstm` 64, 3e-3 | 0,682 ± 0,012 | 0,969 | 0,56 | 0,27 | 0,53 | 0,65 → 0,35 | 0,95 / 0,27 |
+| `lstm_weather` 64, 3e-3 | 0,668 ± 0,014 | 0,970 | 0,53 | 0,24 | 0,53 | 0,71 → 0,35 | 0,96 / 0,30 |
+| **`attention` 64, 1e-3** | **0,705 ± 0,013** | 0,960 | **0,59** | **0,50** | 0,32 | 1,01 → 0,72 | 0,90 / 0,58 |
+
+- **Retenu : attention (taille 64, lr 1e-3)**, seul dans l'erreur-type de la meilleure AP et
+  stable. Il voit deux fois mieux l'arrêt brutal (la raison d'être d'un modèle de séquences),
+  mais moins bien la coupure AIS (que les événements « coupures » couvrent déjà à part).
+- **Le multimodal n'apporte rien** : AIS + météo en entrée (`lstm_weather`) fait jeu égal avec
+  le LSTM AIS seul, et le croisement après coup donne le même ratio gros temps / calme (0,35).
+- **L'Isolation Forest alerte davantage par gros temps** (1,32) : le croisement le ramène à 1,13.
+  100 arbres valent 300 (écart dans le bruit) : `v2` est gardée.
+- Les réseaux ont presque tous fait les 10 passes : l'arrêt anticipé ne s'est pas déclenché, et
+  la taille 64 est le bord de la grille. Une passe plus longue ou plus large peut encore gagner.
+
+Limites : les anomalies injectées sont celles qu'on sait décrire (un modèle bon sur elles
+n'est pas forcément bon sur des comportements inconnus) ; le réglage sur le dernier pli, qui
+compte aussi dans la moyenne, avantage un peu les finalistes, de la même façon pour chaque
+famille.
 
 Artefacts : `ml_artifacts/<zone>/<modèle>/<version>/` (fichier du modèle + `metadata.json` :
 ordre des features, seuil, périodes, empreinte des données, versions des bibliothèques,

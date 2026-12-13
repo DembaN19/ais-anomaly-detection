@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -100,6 +101,52 @@ def _log(metadata: ArtifactMetadata, model_bytes: bytes) -> str:
             mlflow.log_artifacts(directory, artifact_path="model")
         _register(mlflow, metadata, mlflow.get_artifact_uri("model"), run.info.run_id)
         return run.info.run_id
+
+
+def metric_prefix(candidate: str) -> str:
+    """MLflow-safe metric prefix of a candidate name.
+
+    MLflow refuses "[", "=" and "," in metric names: ``attention[hidden=64,lr=0.001]`` becomes
+    ``attention/hidden-64/lr-0.001``.
+
+    Args:
+        candidate: Candidate name, ``family[key=value,...]``.
+
+    Returns:
+        A prefix made of letters, digits, "_", "-", ".", "/" only.
+    """
+    readable = candidate.replace("[", "/").replace("]", "").replace("=", "-").replace(",", "/")
+    return re.sub(r"[^\w\-./]", "_", readable)
+
+
+def log_report(zone_id: str, name: str, report: dict[str, Any]) -> str | None:
+    """Log a comparison report as an MLflow run (metrics per candidate, report as artifact).
+
+    Args:
+        zone_id: Zone of the report.
+        name: Kind of report, also the run name.
+        report: Output of ``evaluation.evaluate`` (``candidates``, ``choice``).
+
+    Returns:
+        The MLflow run id, or None when MLflow is disabled or unreachable.
+    """
+    if not enabled():
+        return None
+    try:
+        import mlflow
+
+        mlflow.set_experiment(f"{EXPERIMENT_PREFIX}/{zone_id}")
+        with mlflow.start_run(run_name=name) as run:
+            chosen = report.get("choice", {}).get("chosen")
+            mlflow.set_tags({"zone_id": zone_id, "report": name, "chosen": str(chosen)})
+            for candidate, entry in report.get("candidates", {}).items():
+                summary = entry.get("summary") or {}
+                mlflow.log_metrics(_flat_metrics(summary, f"{metric_prefix(candidate)}."))
+            mlflow.log_dict(report, f"{name}.json")
+            return run.info.run_id
+    except Exception as exc:  # the report is already stored, MLflow only documents it
+        logger.warning("MLflow logging of the %s report failed: %s", name, exc)
+        return None
 
 
 def _register(mlflow: Any, metadata: ArtifactMetadata, source: str, run_id: str) -> None:

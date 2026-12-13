@@ -143,6 +143,7 @@ def replace_table(engine: sa.Engine, name: str, table: pa.Table, key: str) -> in
         if schema:
             conn.execute(sa.text(f"create schema if not exists {schema}"))
         metadata.create_all(conn)
+        _add_missing_columns(conn, target)  # a newer profile version adds columns
         conn.execute(sa.delete(target))
         rows = table.to_pylist()
         for start in range(0, len(rows), _CHUNK):

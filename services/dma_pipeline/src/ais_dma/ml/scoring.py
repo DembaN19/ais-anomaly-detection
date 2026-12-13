@@ -3,9 +3,9 @@
 Loading a version checks its zone, its feature order and replays its reference prediction:
 a wrong, corrupted or incompatible artifact stops the scoring instead of producing scores.
 Scores are anomaly indicators of one dimension (cahier §8.4): they are stored next to, never
-merged with, the rule-based events and the sanctions matches. An Isolation Forest alert led by a
-manoeuvre in rough weather is marked ``iforest_weather_explained`` (``weather_context``): kept,
-with a lower priority, never removed.
+merged with, the rule-based events and the sanctions matches. An alert of either model led by a
+manoeuvre in rough weather is marked ``*_weather_explained`` (``weather_context``): kept, with a
+lower priority, never removed.
 """
 
 from __future__ import annotations
@@ -38,9 +38,13 @@ SCORE_SCHEMA = pa.schema(
         ("iforest_top_features", pa.string()),
         ("iforest_weather_explained", pa.bool_()),
         ("rough_weather", pa.bool_()),
+        ("wind_gusts_max", pa.float64()),
+        ("wave_height_mean", pa.float64()),
         ("iforest_version", pa.string()),
         ("sequence_score", pa.float64()),
         ("sequence_alert", pa.bool_()),
+        ("sequence_top_features", pa.string()),
+        ("sequence_weather_explained", pa.bool_()),
         ("sequence_version", pa.string()),
     ]
 )
@@ -112,35 +116,67 @@ def _iforest_columns(model: LoadedModel, today: pa.Table) -> dict[str, list]:
         "iforest_top_features": explanations,
         "iforest_version": [model.metadata.version] * len(x),
     }
-    limits = model.metadata.params.get("weather_thresholds")
-    if limits:  # versions trained before the weather context have no thresholds
-        rough = weather_context.rough(today, limits)
-        columns["rough_weather"] = rough.tolist()
-        columns["iforest_weather_explained"] = weather_context.explained(
-            alerts, explanations, rough
-        )
+    columns.update(_weather_columns(model, today, "iforest", alerts, explanations))
     return columns
+
+
+def _weather_columns(
+    model: LoadedModel,
+    today: pa.Table,
+    prefix: str,
+    alerts: np.ndarray,
+    explanations: list[str | None],
+) -> dict[str, list]:
+    """Rough weather of each hour and the alerts it explains (versions with thresholds only)."""
+    limits = model.metadata.params.get("weather_thresholds")
+    if not limits:  # versions trained before the weather context have no thresholds
+        return {}
+    rough = weather_context.rough(today, limits)
+    return {
+        "rough_weather": rough.tolist(),
+        f"{prefix}_weather_explained": weather_context.explained(alerts, explanations, rough),
+    }
 
 
 def _sequence_columns(
     model: LoadedModel, today: pa.Table, previous: pa.Table | None
 ) -> dict[str, list]:
-    """Score of each (mmsi, hour) of the day from its window ending at that hour."""
+    """Score of each (mmsi, hour) of the day from its window ending at that hour.
+
+    Alerts are explained by the features their last hour reconstructs worst, then crossed with
+    the weather of that hour.
+    """
     window = model.metadata.params["window"]
     history = today if previous is None else pa.concat_tables([previous, today])
     hours: list[datetime] = sorted(set(today["hour_ts"].to_pylist()))
     values, masks, keys = sequence.build_windows(
         history, model.metadata.feature_names, window, hours
     )
-    by_key = dict(zip(keys, model.model.score(values, masks).tolist(), strict=True))
-    pairs = zip(today["mmsi"].to_pylist(), today["hour_ts"].to_pylist(), strict=True)
-    scores = [by_key.get(pair) for pair in pairs]
+    window_scores = model.model.score(values, masks)
     threshold = model.metadata.threshold
-    return {
+    flagged = np.flatnonzero(window_scores >= threshold)
+    texts = model.model.explain(values[flagged], masks[flagged]) if len(flagged) else []
+    position = {key: k for k, key in enumerate(keys)}
+    explained_by = {keys[k]: text for k, text in zip(flagged, texts, strict=True)}
+    pairs = list(zip(today["mmsi"].to_pylist(), today["hour_ts"].to_pylist(), strict=True))
+    scores = [
+        float(window_scores[position[p]]) if p in position else None for p in pairs
+    ]  # fmt: skip
+    alerts = [None if s is None else bool(s >= threshold) for s in scores]
+    explanations = [explained_by.get(p) for p in pairs]
+    columns = {
         "sequence_score": scores,
-        "sequence_alert": [None if s is None else s >= threshold for s in scores],
+        "sequence_alert": alerts,
+        "sequence_top_features": explanations,
         "sequence_version": [model.metadata.version] * today.num_rows,
     }
+    as_bool = np.array([bool(a) for a in alerts], dtype=bool)
+    columns.update(_weather_columns(model, today, "sequence", as_bool, explanations))
+    return columns
+
+
+# Hourly weather copied into the scores, so the vessel summary can show what the ship met.
+WEATHER_SHOWN = ("wind_gusts_max", "wave_height_mean")
 
 
 def score_day(
@@ -168,10 +204,16 @@ def score_day(
         "hour_ts": today["hour_ts"],
         "zone_id": [zone_id] * n,
     }
+    for name in WEATHER_SHOWN:  # the weather the analyst sees next to the alerts
+        if name in today.column_names:
+            columns[name] = today[name].to_pylist()
     if forest is not None:
         columns.update(_iforest_columns(forest, today))
     if seq is not None:
-        columns.update(_sequence_columns(seq, today, previous))
+        seq_columns = _sequence_columns(seq, today, previous)
+        if "rough_weather" in columns:  # the forest's, from the same training quantile
+            seq_columns.pop("rough_weather", None)
+        columns.update(seq_columns)
     arrays = [
         pa.array(columns[f.name], f.type) if f.name in columns else pa.nulls(n, f.type)
         for f in SCORE_SCHEMA
@@ -189,33 +231,80 @@ VESSEL_SCORE_SCHEMA = pa.schema(
         ("iforest_weather_explained_hours", pa.int64()),
         ("sequence_max_score", pa.float64()),
         ("sequence_alert_hours", pa.int64()),
+        ("sequence_top_features", pa.string()),
+        ("sequence_weather_explained_hours", pa.int64()),
+        ("rough_weather_hours", pa.int64()),
+        ("wind_gusts_max_ms", pa.float64()),
+        ("wave_height_max_m", pa.float64()),
         ("iforest_version", pa.string()),
         ("sequence_version", pa.string()),
     ]
 )
 
 
+# Columns added to the score files over time: older files read them as null.
+_LATER_SCORE_COLUMNS = (
+    ("rough_weather", pa.bool_()),
+    ("wind_gusts_max", pa.float64()),
+    ("wave_height_mean", pa.float64()),
+    ("sequence_top_features", pa.string()),
+    ("sequence_weather_explained", pa.bool_()),
+)
+
+
+def _new_summary(row: dict) -> dict:
+    """Empty per-vessel summary of a day, before its first hour."""
+    return {
+        "mmsi": row["mmsi"], "zone_id": row["zone_id"], "iforest_max_score": None,
+        "iforest_alert_hours": 0, "iforest_top_features": None,
+        "iforest_weather_explained_hours": 0, "sequence_max_score": None,
+        "sequence_alert_hours": 0, "sequence_top_features": None,
+        "sequence_weather_explained_hours": 0, "rough_weather_hours": None,
+        "wind_gusts_max_ms": None, "wave_height_max_m": None,
+        "iforest_version": row["iforest_version"], "sequence_version": row["sequence_version"],
+    }  # fmt: skip
+
+
+def _higher(value: float | None, best: float | None) -> bool:
+    """Whether ``value`` beats the best so far (None never beats, anything beats None)."""
+    return value is not None and (best is None or value > best)
+
+
+def _add_hour(summary: dict, row: dict) -> None:
+    """Fold one scored hour into the vessel's daily summary."""
+    if _higher(row["iforest_score"], summary["iforest_max_score"]):
+        summary["iforest_max_score"] = row["iforest_score"]
+        summary["iforest_top_features"] = row["iforest_top_features"]
+    if _higher(row["sequence_score"], summary["sequence_max_score"]):
+        summary["sequence_max_score"] = row["sequence_score"]
+        summary["sequence_top_features"] = row["sequence_top_features"]
+    for model in ("iforest", "sequence"):
+        summary[f"{model}_alert_hours"] += int(bool(row[f"{model}_alert"]))
+        summary[f"{model}_weather_explained_hours"] += int(bool(row[f"{model}_weather_explained"]))
+    if row["rough_weather"] is not None:  # unknown stays None, not zero
+        summary["rough_weather_hours"] = (summary["rough_weather_hours"] or 0) + int(
+            row["rough_weather"]
+        )
+    for source, target in (("wind_gusts_max", "wind_gusts_max_ms"),
+                           ("wave_height_mean", "wave_height_max_m")):  # fmt: skip
+        if _higher(row[source], summary[target]):
+            summary[target] = row[source]
+
+
 def vessel_day_scores(scores: pa.Table) -> pa.Table:
-    """Per-vessel daily summary: worst hour, alert hours (and those the weather explains)."""
+    """Per-vessel daily summary: worst hour of each model and its explanation, alert hours
+    (and those the weather explains), rough-weather hours and the worst gusts and waves met.
+
+    Args:
+        scores: Hourly scores of one day (SCORE_SCHEMA, or an older subset of it).
+
+    Returns:
+        One row per vessel with VESSEL_SCORE_SCHEMA, sorted by MMSI.
+    """
+    for name, field in _LATER_SCORE_COLUMNS:
+        if name not in scores.column_names:
+            scores = scores.append_column(name, pa.nulls(scores.num_rows, field))
     best: dict[int, dict] = {}
     for row in scores.to_pylist():
-        summary = best.setdefault(row["mmsi"], {
-            "mmsi": row["mmsi"], "zone_id": row["zone_id"], "iforest_max_score": None,
-            "iforest_alert_hours": 0, "iforest_top_features": None,
-            "iforest_weather_explained_hours": 0, "sequence_max_score": None,
-            "sequence_alert_hours": 0, "iforest_version": row["iforest_version"],
-            "sequence_version": row["sequence_version"],
-        })  # fmt: skip
-        score = row["iforest_score"]
-        if score is not None and (summary["iforest_max_score"] is None
-                                  or score > summary["iforest_max_score"]):  # fmt: skip
-            summary["iforest_max_score"] = score
-            summary["iforest_top_features"] = row["iforest_top_features"]
-        seq = row["sequence_score"]
-        if seq is not None and (summary["sequence_max_score"] is None
-                                or seq > summary["sequence_max_score"]):  # fmt: skip
-            summary["sequence_max_score"] = seq
-        summary["iforest_alert_hours"] += int(bool(row["iforest_alert"]))
-        summary["iforest_weather_explained_hours"] += int(bool(row["iforest_weather_explained"]))
-        summary["sequence_alert_hours"] += int(bool(row["sequence_alert"]))
+        _add_hour(best.setdefault(row["mmsi"], _new_summary(row)), row)
     return pa.Table.from_pylist([best[m] for m in sorted(best)], schema=VESSEL_SCORE_SCHEMA)

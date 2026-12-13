@@ -16,7 +16,7 @@ from typing import Any
 import pyarrow as pa
 import sqlalchemy as sa
 
-PROFILE_VERSION = "1"
+PROFILE_VERSION = "2"  # 2: weather context of the alerts, sequence explanation
 
 PROFILE_SCHEMA = pa.schema(
     [
@@ -29,6 +29,12 @@ PROFILE_SCHEMA = pa.schema(
         ("anomaly_sequence_max", pa.float64()),
         ("anomaly_sequence_alert_hours", pa.int64()),
         ("anomaly_top_features", pa.string()),
+        ("anomaly_iforest_weather_explained_hours", pa.int64()),
+        ("anomaly_sequence_top_features", pa.string()),
+        ("anomaly_sequence_weather_explained_hours", pa.int64()),
+        ("rough_weather_hours", pa.int64()),
+        ("wind_gusts_max_ms", pa.float64()),
+        ("wave_height_max_m", pa.float64()),
         ("dark_events", pa.int64()),
         ("dark_hours_total", pa.float64()),
         ("spoofing_position_jumps", pa.int64()),
@@ -108,6 +114,33 @@ def _max(a: float | None, b: float | None) -> float | None:
     return b if a is None else a if b is None else max(a, b)
 
 
+def _beats(value: float | None, best: float | None) -> bool:
+    return value is not None and (best is None or value > best)
+
+
+def _add_scores(p: dict, row: dict) -> None:
+    """One vessel-day of model scores into its profile: worst score of each model with its
+    explanation, alert hours, those the weather explains, and the weather met.
+
+    Days loaded before the weather context lack its columns: they count as zero or unknown.
+    """
+    if _beats(row["iforest_max_score"], p["anomaly_iforest_max"]):
+        p["anomaly_iforest_max"] = row["iforest_max_score"]
+        p["anomaly_top_features"] = row["iforest_top_features"]
+    if _beats(row["sequence_max_score"], p["anomaly_sequence_max"]):
+        p["anomaly_sequence_max"] = row["sequence_max_score"]
+        p["anomaly_sequence_top_features"] = row.get("sequence_top_features")
+    p["anomaly_iforest_alert_hours"] += row["iforest_alert_hours"] or 0
+    p["anomaly_sequence_alert_hours"] += row["sequence_alert_hours"] or 0
+    for model in ("iforest", "sequence"):
+        p[f"anomaly_{model}_weather_explained_hours"] += (
+            row.get(f"{model}_weather_explained_hours") or 0
+        )
+    p["rough_weather_hours"] += row.get("rough_weather_hours") or 0
+    for name in ("wind_gusts_max_ms", "wave_height_max_m"):
+        p[name] = _max(p[name], row.get(name))
+
+
 def _add_behaviour(profiles: dict, inputs: dict, new: Any) -> None:
     """Daily aggregates, scores and events into the per-vessel rows."""
     for row in inputs["gold_vessel_day"]:
@@ -118,15 +151,7 @@ def _add_behaviour(profiles: dict, inputs: dict, new: Any) -> None:
             p["spoofing_max_calculated_speed_kn"], row["max_calculated_speed_kn"]
         )
     for row in inputs["vessel_scores_day"]:
-        p = new(row["mmsi"])
-        if (row["iforest_max_score"] or float("-inf")) > (
-            p["anomaly_iforest_max"] or float("-inf")
-        ):
-            p["anomaly_iforest_max"] = row["iforest_max_score"]
-            p["anomaly_top_features"] = row["iforest_top_features"]
-        p["anomaly_iforest_alert_hours"] += row["iforest_alert_hours"] or 0
-        p["anomaly_sequence_max"] = _max(p["anomaly_sequence_max"], row["sequence_max_score"])
-        p["anomaly_sequence_alert_hours"] += row["sequence_alert_hours"] or 0
+        _add_scores(new(row["mmsi"]), row)
     for row in inputs["dark_events"]:
         p = new(row["mmsi"])
         p["dark_events"] += 1
@@ -202,12 +227,27 @@ KPI_DAILY_SCHEMA = pa.schema(
         ("sts_candidates_excluded", pa.int64()),
         ("identity_events", pa.int64()),
         ("vessels_with_position_jump", pa.int64()),
+        ("ml_alert_hours", pa.int64()),
+        ("ml_alert_hours_weather_explained", pa.int64()),
+        ("vessels_with_unexplained_ml_alert", pa.int64()),
     ]
 )
 
 
 def _share(part: int, whole: int) -> float | None:
     return part / whole if whole else None
+
+
+def _alert_hours(row: dict) -> int:
+    """Alert hours of both models in a vessel-day of scores."""
+    return (row["iforest_alert_hours"] or 0) + (row["sequence_alert_hours"] or 0)
+
+
+def _explained_hours(row: dict) -> int:
+    """Alert hours of both models the rough weather explains (zero before the weather context)."""
+    return (row.get("iforest_weather_explained_hours") or 0) + (
+        row.get("sequence_weather_explained_hours") or 0
+    )
 
 
 def kpi_daily(inputs: dict[str, list[dict]], start: date, end: date) -> pa.Table:
@@ -221,11 +261,9 @@ def kpi_daily(inputs: dict[str, list[dict]], start: date, end: date) -> pa.Table
 
         observed = {r["mmsi"] for r in today("gold_vessel_day")}
         scored = today("vessel_scores_day")
-        alerted = {
-            r["mmsi"]
-            for r in scored
-            if (r["iforest_alert_hours"] or 0) + (r["sequence_alert_hours"] or 0) > 0
-        }
+        alerted = {r["mmsi"] for r in scored if _alert_hours(r) > 0}
+        explained = sum(_explained_hours(r) for r in scored)
+        unexplained = {r["mmsi"] for r in scored if _alert_hours(r) > _explained_hours(r)}
         dark = today("dark_events")
         dark_vessels = {r["mmsi"] for r in dark}
         sts = today("sts_candidates")
@@ -245,6 +283,9 @@ def kpi_daily(inputs: dict[str, list[dict]], start: date, end: date) -> pa.Table
                 "vessels_with_position_jump": sum(
                     1 for r in today("gold_vessel_day") if (r["n_jumps"] or 0) > 0
                 ),
+                "ml_alert_hours": sum(_alert_hours(r) for r in scored),
+                "ml_alert_hours_weather_explained": explained,
+                "vessels_with_unexplained_ml_alert": len(unexplained),
             })  # fmt: skip
         day += timedelta(days=1)
     return pa.Table.from_pylist(rows, schema=KPI_DAILY_SCHEMA)

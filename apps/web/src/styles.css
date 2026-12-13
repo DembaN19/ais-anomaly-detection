@@ -99,3 +99,27 @@ main{position:relative;min-height:0}.map{position:absolute;inset:0}.vessel-marke
 @keyframes vessel-pulse{from{transform:scale(.5);opacity:1}to{transform:scale(1.4);opacity:0}}
 @media (prefers-reduced-motion:reduce){.vessel-marker.selected::after{animation:none;opacity:.6}}
 .kpi-scope{display:block;margin-top:2px;color:#667085;font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+
+/* --- Gold ML: model explanations and weather context --- */
+.explain-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin:12px 0 8px}
+.explain-card{border:1px solid var(--border);border-radius:12px;padding:12px 16px;background:var(--page)}
+.explain-head{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap}
+.explain-head h3{margin:0;font-size:14px}
+.feature-list{list-style:none;padding:0;margin:10px 0 0;display:grid;gap:10px}
+.feature-list li{display:grid;grid-template-columns:minmax(0,1fr) auto;grid-template-areas:"name value" "bar bar";gap:4px 12px;font-size:13px}
+.feature-name{grid-area:name;color:var(--ink);overflow-wrap:anywhere}
+.feature-value{grid-area:value;color:var(--ink-2);font-variant-numeric:tabular-nums}
+.feature-list .bar-track{grid-area:bar;height:8px;background:var(--grid);border-radius:4px}
+.feature-list .bar{height:8px;border-radius:0 4px 4px 0}
+.weather-mark{color:var(--ink-2);margin-right:4px}
+.pill{display:inline-flex;align-items:center;gap:2px;font-size:12px;border:1px solid var(--border);border-radius:999px;padding:2px 8px;color:var(--ink-2);white-space:nowrap;background:var(--surface)}
+.pill-strong{border-color:var(--ink);color:var(--ink);font-weight:600}
+.pill-weather{color:var(--ink-2);border-style:dashed}
+.key-box{display:inline-block;width:10px;height:10px;border-radius:3px}
+.strip-cell{fill:var(--ink-2);background:var(--ink-2)}
+.tooltip-sep{height:1px;background:var(--grid);margin:4px 0}
+.panel-card h3{font-size:14px;margin:18px 0 6px}
+@media(max-width:900px){.explain-grid{grid-template-columns:1fr}}
+.muted{color:var(--muted)}
+.scroll.tall{max-height:560px}
+.data-table tr.selected-row td{background:color-mix(in srgb,var(--series-1) 8%,transparent)}

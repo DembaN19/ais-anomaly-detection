@@ -9,7 +9,8 @@ from __future__ import annotations
 import hashlib
 import importlib.metadata
 import logging
-from datetime import date, timedelta
+from dataclasses import replace
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 import numpy as np
@@ -19,6 +20,7 @@ import pyarrow.compute as pc
 from services.dma_pipeline.src.ais_dma.io import exists, read_parquet
 from services.dma_pipeline.src.ais_dma.layout import vessel_hour_key
 from services.dma_pipeline.src.ais_dma.ml import (
+    evaluation,
     features,
     iforest,
     registry,
@@ -34,7 +36,7 @@ REFERENCE_ROWS = 8
 
 
 def feature_names(with_weather: bool) -> list[str]:
-    """AIS features, plus the weather block when asked (context of the sequence model)."""
+    """AIS features, plus the weather block when asked (comparison only)."""
     return features.AIS_FEATURES + (features.WEATHER_FEATURES if with_weather else [])
 
 
@@ -148,8 +150,9 @@ def _training_info(zone: ZoneConfig, train: pa.Table) -> dict[str, Any]:
 
 
 def train_iforest(
-    ctx: Context, zone: ZoneConfig, version: str, with_weather: bool = False, seed: int = 0
-) -> registry.ArtifactMetadata:
+    ctx: Context, zone: ZoneConfig, version: str, with_weather: bool = False, seed: int = 0,
+    grid: list[dict[str, Any]] | None = None,
+) -> registry.ArtifactMetadata:  # fmt: skip
     """Train the Isolation Forest of a zone and store it as ``version``.
 
     The forest learns the vessel behaviour (AIS features): with the weather as inputs it
@@ -162,6 +165,8 @@ def train_iforest(
         version: New version name (must not exist).
         with_weather: Also give it the weather features as inputs (comparison only).
         seed: Sampling and model seed.
+        grid: Configurations to try (default ``iforest.DEFAULT_GRID``; one configuration, e.g.
+            the one ``evaluate-models`` chose, to train it alone).
 
     Returns:
         The stored metadata.
@@ -178,9 +183,7 @@ def train_iforest(
             raise ValueError(f"{zone.zone_id}: no vessel-hour rows in the {name} period")
         if name == "train":
             training = _training_info(zone, keys)
-    # Same seed, so the same sampled training rows.
-    severity, _ = load_matrix(ctx, zone, zone.train, seed, weather_context.SEVERITY_FEATURES)
-    trained = iforest.train(x["train"], x["validation"], x["test"], zone.alert_quantile)
+    trained = iforest.train(x["train"], x["validation"], x["test"], zone.alert_quantile, grid)
     sample = x["validation"][: min(2000, len(x["validation"]))]
     trained.metrics["shap_global"] = iforest.global_importance(trained.pipeline, sample, names)
     reference = x["validation"][:REFERENCE_ROWS]
@@ -196,8 +199,7 @@ def train_iforest(
             **trained.params,
             "seed": seed,
             "with_weather": with_weather,
-            "weather_thresholds": weather_context.thresholds(severity),
-            "rough_quantile": weather_context.ROUGH_QUANTILE,
+            **_weather_params(ctx, zone, seed),
         },
         training=training,
         metrics=trained.metrics,
@@ -211,71 +213,75 @@ def train_iforest(
     return metadata
 
 
+def _weather_params(ctx: Context, zone: ZoneConfig, seed: int) -> dict[str, Any]:
+    """Rough-weather thresholds of the training period, stored with a model version."""
+    # Same seed as the training rows, so the same sampled hours.
+    severity, _ = load_matrix(ctx, zone, zone.train, seed, weather_context.SEVERITY_FEATURES)
+    return {
+        "weather_thresholds": weather_context.thresholds(severity),
+        "rough_quantile": weather_context.ROUGH_QUANTILE,
+    }
+
+
 def load_windows(
     ctx: Context, zone: ZoneConfig, split: Split, names: list[str], window: int, seed: int
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Sampled windows ending in a period (each day with the previous day as history)."""
+    """Sampled windows ending in a period (each day with the previous day as history).
+
+    The window ends are drawn first, among the day's vessel-hours, and only their vessels are
+    kept: a day builds a few hundred windows instead of all of them (~50,000, 1 h 30 over the
+    history).
+    """
+    values, masks, _ = load_windows_with_days(ctx, zone, split, names, window, seed)
+    return values, masks
+
+
+def load_windows_with_days(
+    ctx: Context, zone: ZoneConfig, split: Split, names: list[str], window: int, seed: int,
+    dtype: type = np.float64,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:  # fmt: skip
+    """``load_windows``, plus the day each window ends on (to cut periods afterwards).
+
+    ``dtype`` float32 halves the memory of the long comparisons.
+    """
     rng = np.random.default_rng(seed)
-    values, masks = [], []
+    values, masks, days = [], [], []
     for day in _days(split):
         today = read_day(ctx, zone, day, model_columns(names))
         if today is None or today.num_rows == 0:
             continue
+        if today.num_rows > zone.max_windows_per_day:
+            keep = np.sort(rng.choice(today.num_rows, zone.max_windows_per_day, replace=False))
+            drawn = today.take(pa.array(keep))
+        else:
+            drawn = today
+        ends = set(zip(drawn["mmsi"].to_pylist(), drawn["hour_ts"].to_pylist(), strict=True))
         before = read_day(ctx, zone, day - timedelta(days=1), model_columns(names))
         both = today if before is None else pa.concat_tables([before, today])
-        hours = sorted(set(today["hour_ts"].to_pylist()))
-        v, m, _ = sequence.build_windows(both, names, window, hours)
-        if len(v) > zone.max_windows_per_day:
-            keep = np.sort(rng.choice(len(v), zone.max_windows_per_day, replace=False))
-            v, m = v[keep], m[keep]
-        values.append(v)
+        vessels = pa.array(sorted({mmsi for mmsi, _ in ends}), both.schema.field("mmsi").type)
+        both = both.filter(pc.is_in(both["mmsi"], value_set=vessels))
+        v, m, _ = sequence.build_windows(both, names, window, ends=ends)
+        values.append(v.astype(dtype, copy=False))
         masks.append(m)
+        days.append(np.full(len(v), day.toordinal()))
     if not values:
-        return np.zeros((0, window, len(names))), np.zeros((0, window), np.float32)
-    return np.concatenate(values), np.concatenate(masks)
-
-
-def _fit_and_rate(
-    data: dict[str, tuple[np.ndarray, np.ndarray]], loaded: list[str], inputs: list[str],
-    arch: str, epochs: int, seed: int, quantile: float,
-) -> tuple[sequence.SequenceModel, float, dict[str, Any]]:  # fmt: skip
-    """Fit on train (AIS targets), threshold on validation, report on test.
-
-    Args:
-        data: Windows and masks per period, columns in ``loaded`` order.
-        loaded: Columns of the windows.
-        inputs: Columns given to the model (the AIS targets, plus context columns).
-        arch: "lstm" or "attention".
-        epochs: Training passes.
-        seed: Model seed.
-        quantile: Validation quantile used as threshold.
-
-    Returns:
-        The model, its threshold and its summary (with the test scores).
-    """
-    idx = [loaded.index(name) for name in inputs]
-    model = sequence.fit(data["train"][0][:, :, idx], data["train"][1], inputs, arch,
-                         epochs=epochs, seed=seed, targets=features.AIS_FEATURES)  # fmt: skip
-    val = model.score(data["validation"][0][:, :, idx], data["validation"][1])
-    test = model.score(data["test"][0][:, :, idx], data["test"][1])
-    threshold = float(np.quantile(val, quantile)) if len(val) else float("inf")
-    summary = {
-        "validation_error_mean": float(np.mean(val)) if len(val) else None,
-        "test_error_mean": float(np.mean(test)) if len(test) else None,
-        "test_alert_rate": float(np.mean(test >= threshold)) if len(test) else None,
-    }
-    return model, threshold, {"summary": summary, "test_scores": test}
+        empty = np.zeros((0, window, len(names)))
+        return empty, np.zeros((0, window), np.float32), np.zeros(0, dtype=int)
+    return np.concatenate(values), np.concatenate(masks), np.concatenate(days)
 
 
 def train_sequence(
     ctx: Context, zone: ZoneConfig, version: str, arch: str = "lstm", window: int = 24,
-    epochs: int = 5, seed: int = 0,
+    epochs: int = 10, seed: int = 0, with_weather: bool = False, hidden: int = 32,
+    lr: float = 1e-3,
 ) -> registry.ArtifactMetadata:  # fmt: skip
-    """Train the autoencoder of the AIS behaviour with the weather as context.
+    """Train the autoencoder of the AIS behaviour of a zone and store it as ``version``.
 
-    It is compared with the same model without the weather, on the same windows and the same
-    AIS targets: a lower error with the context means the weather explains part of the
-    behaviour (``weather_context_error_reduction``).
+    It reconstructs the AIS features only. The weather is not an input by default: the alerts
+    are crossed with it afterwards (``weather_context``), with the rough-weather thresholds of
+    the training period stored with the version. The weather as an input context (v2) gave a
+    higher error than the AIS alone, ``with_weather`` keeps it for comparison. Training stops
+    early when the error on the last 10 % of the training days stops improving.
 
     Args:
         ctx: Run context (store).
@@ -283,36 +289,39 @@ def train_sequence(
         version: New version name.
         arch: "lstm" or "attention".
         window: Window length in hours.
-        epochs: Training passes.
+        epochs: Maximum training passes.
         seed: Sampling and model seed.
+        with_weather: Also give it the weather features as input context (comparison only).
+        hidden: Hidden size.
+        lr: Adam learning rate.
 
     Returns:
-        The stored metadata (the model with the weather context; the comparison is in its
-        metrics).
+        The stored metadata.
     """
-    names = feature_names(True)
-    data = {name: load_windows(ctx, zone, getattr(zone, name), names, window, seed)
-            for name in ("train", "validation", "test")}  # fmt: skip
-    if len(data["train"][0]) == 0 or len(data["validation"][0]) == 0:
+    names = feature_names(with_weather)
+    train_values, train_masks, train_days = load_windows_with_days(
+        ctx, zone, zone.train, names, window, seed
+    )
+    data = {"train": (train_values, train_masks)}
+    for name in ("validation", "test"):
+        data[name] = load_windows(ctx, zone, getattr(zone, name), names, window, seed)
+    if len(train_values) == 0 or len(data["validation"][0]) == 0:
         raise ValueError(f"{zone.zone_id}: no windows in the train or validation period")
-    model, threshold, fused = _fit_and_rate(
-        data, names, names, arch, epochs, seed, zone.alert_quantile
-    )
-    _, ais_threshold, ais_only = _fit_and_rate(
-        data, names, feature_names(False), arch, epochs, seed, zone.alert_quantile
-    )
-    with_context = fused["summary"]["validation_error_mean"]
-    without = ais_only["summary"]["validation_error_mean"]
-    alerts_fused = fused["test_scores"] >= threshold
-    alerts_ais = ais_only["test_scores"] >= ais_threshold
-    union = np.sum(alerts_fused | alerts_ais)
+    fit, stop = evaluation.early_stopping_split(train_days)
+    model = sequence.fit(
+        train_values[fit], train_masks[fit], names, arch, hidden=hidden, epochs=epochs,
+        seed=seed, targets=features.AIS_FEATURES, lr=lr,
+        early_stopping=(train_values[stop], train_masks[stop]),
+    )  # fmt: skip
+    val = model.score(*data["validation"])
+    test = model.score(*data["test"])
+    threshold = float(np.quantile(val, zone.alert_quantile))
     metrics = {
-        "ais_weather": fused["summary"],
-        "ais_only": ais_only["summary"],
-        "test_alert_jaccard": float(np.sum(alerts_fused & alerts_ais) / union) if union else None,
-        "weather_context_error_reduction": (1 - with_context / without) if without else None,
+        "validation_error_mean": float(np.mean(val)),
+        "test_error_mean": float(np.mean(test)) if len(test) else None,
+        "test_alert_rate": float(np.mean(test >= threshold)) if len(test) else None,
         "windows": {name: int(len(v[0])) for name, v in data.items()},
-        "note": "no labels: reconstruction errors and alert overlap only, no accuracy",
+        "note": "no labels: reconstruction errors and alert rates only, no accuracy",
     }
     ref_values, ref_masks = (
         data["validation"][0][:REFERENCE_ROWS],
@@ -331,8 +340,12 @@ def train_sequence(
             "targets": features.AIS_FEATURES,
             "window": window,
             "hidden": model.hidden,
+            "lr": lr,
             "epochs": epochs,
+            "epochs_run": model.epochs_run,
             "seed": seed,
+            "with_weather": with_weather,
+            **_weather_params(ctx, zone, seed),
         },  # fmt: skip
         training={"source": zone.source, "windows": metrics["windows"]},
         metrics=metrics,
@@ -348,3 +361,40 @@ def train_sequence(
     registry.save(ctx.filesystem, ctx.root, metadata, content)
     tracking.log_version(metadata, content)
     return metadata
+
+
+def evaluate_models(
+    ctx: Context, zone: ZoneConfig, n_folds: int = 4, window: int = 24,
+    windows_per_day: int = 200, seed: int = 0,
+    search: tuple[evaluation.Candidate, ...] = evaluation.SEARCH_SPACE,
+) -> dict[str, Any]:  # fmt: skip
+    """Tune and compare the model families by temporal cross-validation (``evaluation``).
+
+    Reads the windows of the train and validation periods only (the test stays unseen), with
+    the weather (input of the multimodal candidate, rough weather of the others). Fewer windows
+    per day than for training keep the ~70 fits to a few hours; the report goes to the store
+    next to the versions and to MLflow.
+
+    Args:
+        ctx: Run context (store).
+        zone: Zone configuration.
+        n_folds: Number of temporal folds.
+        window: Window length in hours.
+        windows_per_day: Windows drawn per day.
+        seed: Sampling, injection and model seed.
+        search: Configurations to try.
+
+    Returns:
+        The report, with each family's best configuration and the choice.
+    """
+    names = feature_names(True)
+    sampled = replace(zone, max_windows_per_day=windows_per_day)
+    values, masks, days = load_windows_with_days(
+        ctx, sampled, evaluation.evaluation_days(zone), names, window, seed, np.float32
+    )
+    report = evaluation.evaluate(values, masks, days, names, zone, search, n_folds, seed)
+    report.update(zone_id=zone.zone_id, window=window, windows_per_day=windows_per_day,
+                  seed=seed, created_at=datetime.now(UTC).isoformat())  # fmt: skip
+    registry.save_report(ctx.filesystem, ctx.root, zone.zone_id, "model-selection", report)
+    tracking.log_report(zone.zone_id, "model-selection", report)
+    return report

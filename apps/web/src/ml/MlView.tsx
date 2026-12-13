@@ -1,8 +1,10 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { StatTile } from '../analytics/components/Status';
 import { fmtCount, fmtDecimal, fmtPercent } from '../analytics/format';
-import { GoldMlUnavailable, getGoldMl, getVesselDetail, parseTopFeatures, type GoldMlData } from './api';
-import { NATURE_LABELS, VESSEL_ORDERS, type VesselDetail, type VesselOrder, type VesselProfile } from './types';
+import { GoldMlUnavailable, alertDays, getGoldMl, getVesselDetail, type GoldMlData } from './api';
+import { AlertHoursChart } from './components/AlertHoursChart';
+import { Explanation } from './components/Explanation';
+import { NATURE_LABELS, VESSEL_ORDERS, type KpiDaily, type VesselDetail, type VesselOrder, type VesselProfile } from './types';
 
 const PERIODS = [7, 30, 90];
 
@@ -13,7 +15,7 @@ type Props = { onSelectVessel: (mmsi: number) => void };
  * means "unusual", a match keeps its nature and review status; nothing says "illicit".
  */
 export function MlView({ onSelectVessel }: Props) {
-  const [order, setOrder] = useState<VesselOrder>('anomaly');
+  const [order, setOrder] = useState<VesselOrder>('unexplained');
   const [days, setDays] = useState(30);
   const [data, setData] = useState<GoldMlData | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -28,6 +30,7 @@ export function MlView({ onSelectVessel }: Props) {
   useEffect(() => { load(); }, [load]);
 
   const latest = data?.daily[data.daily.length - 1];
+  const weather = data ? weatherShare(data.daily) : null;
 
   return <section className="analytics">
     <div className="filters" role="group" aria-label="Période et tri">
@@ -54,6 +57,8 @@ export function MlView({ onSelectVessel }: Props) {
                              hint={`${fmtCount(latest.vessels_scored)} notés`} />}
         {latest && <StatTile label="En alerte ML" value={fmtPercent(latest.share_with_ml_alert)}
                              hint={`${fmtCount(latest.vessels_with_ml_alert)} sur ${fmtCount(latest.vessels_scored)} navires notés`} />}
+        {weather && <StatTile label="Alertes ML expliquées par la météo" value={fmtPercent(weather.share)}
+                              hint={`${fmtCount(weather.explained)} h sur ${fmtCount(weather.total)} h d'alerte · ${days} jours`} />}
         {latest && <StatTile label="Avec coupure AIS" value={fmtPercent(latest.share_with_dark_event)}
                              hint={`${fmtCount(latest.vessels_with_dark_event)} sur ${fmtCount(latest.vessels_observed)} · couverture possible`} />}
       </div>
@@ -62,11 +67,12 @@ export function MlView({ onSelectVessel }: Props) {
         <h2>Indicateurs par jour</h2>
         <p className="sub">Chaque valeur avec son dénominateur ; les candidats STS exclus (port, mouillage) restent comptés à part</p>
         <table className="data-table">
-          <thead><tr><th>Jour</th><th className="num">Observés</th><th className="num">Alerte ML</th><th className="num">Coupures</th>
+          <thead><tr><th>Jour</th><th className="num">Observés</th><th className="num">Alerte ML</th><th className="num" title="navires dont au moins une heure d'alerte n'est pas expliquée par le gros temps">hors météo</th><th className="num">Coupures</th>
             <th className="num">STS gardés</th><th className="num">STS exclus</th><th className="num">Identité</th><th className="num">Sauts</th></tr></thead>
           <tbody>{[...data.daily].reverse().slice(0, 31).map(d => <tr key={d.day}>
             <td>{d.day}</td><td className="num">{fmtCount(d.vessels_observed)}</td>
-            <td className="num">{fmtCount(d.vessels_with_ml_alert)} <span className="sub">/ {fmtCount(d.vessels_scored)}</span></td>
+            <td className="num">{fmtCount(d.vessels_with_ml_alert)} <span className="muted">/ {fmtCount(d.vessels_scored)}</span></td>
+            <td className="num">{d.vessels_with_unexplained_ml_alert == null ? '—' : fmtCount(d.vessels_with_unexplained_ml_alert)}</td>
             <td className="num">{fmtCount(d.dark_events)}</td><td className="num">{fmtCount(d.sts_candidates_kept)}</td>
             <td className="num">{fmtCount(d.sts_candidates_excluded)}</td><td className="num">{fmtCount(d.identity_events)}</td>
             <td className="num">{fmtCount(d.vessels_with_position_jump)}</td>
@@ -92,7 +98,7 @@ export function MlView({ onSelectVessel }: Props) {
       <article className="panel-card wide">
         <h2>Navires signalés — {VESSEL_ORDERS[order]}</h2>
         <p className="sub">Une colonne par dimension · cliquer une ligne pour les preuves</p>
-        <VesselTable rows={data.vessels} onOpen={setSelected} />
+        <div className="scroll tall"><VesselTable rows={data.vessels} selected={selected} onOpen={setSelected} /></div>
       </article>
 
       {selected !== null && <article className="panel-card wide">
@@ -102,16 +108,17 @@ export function MlView({ onSelectVessel }: Props) {
   </section>;
 }
 
-function VesselTable({ rows, onOpen }: { rows: VesselProfile[]; onOpen: (mmsi: number) => void }) {
+function VesselTable({ rows, selected, onOpen }: { rows: VesselProfile[]; selected: number | null; onOpen: (mmsi: number) => void }) {
   if (rows.length === 0) return <p className="empty">Aucun navire signalé sur la fenêtre.</p>;
   return <table className="data-table">
-    <thead><tr><th>MMSI</th><th className="num">Score IF</th><th className="num">h alerte</th><th className="num">Score séquence</th>
+    <thead><tr><th>MMSI</th><th className="num">Score IF</th><th className="num">h alerte</th><th title="heures d'alerte expliquées par le gros temps">dont météo</th><th className="num">Score séquence</th>
       <th className="num">Coupures (h)</th><th className="num">Sauts</th><th className="num">STS</th><th className="num">Identité</th>
       <th>Listes</th><th>Revue</th></tr></thead>
-    <tbody>{rows.map(r => <tr key={r.mmsi}>
+    <tbody>{rows.map(r => <tr key={r.mmsi} className={r.mmsi === selected ? 'selected-row' : undefined}>
       <td><button className="link" onClick={() => onOpen(r.mmsi)}>{r.mmsi}</button></td>
       <td className="num">{fmtDecimal(r.anomaly_iforest_max)}</td>
       <td className="num">{fmtCount(r.anomaly_iforest_alert_hours + r.anomaly_sequence_alert_hours)}</td>
+      <td><WeatherCell r={r} /></td>
       <td className="num">{fmtDecimal(r.anomaly_sequence_max)}</td>
       <td className="num">{fmtCount(r.dark_events)} <span className="sub">({fmtDecimal(r.dark_hours_total)})</span></td>
       <td className="num">{fmtCount(r.spoofing_position_jumps)}</td>
@@ -123,6 +130,25 @@ function VesselTable({ rows, onOpen }: { rows: VesselProfile[]; onOpen: (mmsi: n
   </table>;
 }
 
+/** Share of the alert hours of the period that rough weather explains (null before the weather context). */
+function weatherShare(daily: KpiDaily[]): { share: number | null; explained: number; total: number } | null {
+  const known = daily.filter(d => d.ml_alert_hours != null);
+  if (known.length === 0) return null;
+  const total = known.reduce((sum, d) => sum + (d.ml_alert_hours ?? 0), 0);
+  const explained = known.reduce((sum, d) => sum + (d.ml_alert_hours_weather_explained ?? 0), 0);
+  return { share: total ? explained / total : null, explained, total };
+}
+
+/** Alert hours the weather explains, as a pill; nothing explained stays quiet. */
+function WeatherCell({ r }: { r: VesselProfile }) {
+  const alerts = r.anomaly_iforest_alert_hours + r.anomaly_sequence_alert_hours;
+  const explained = (r.anomaly_iforest_weather_explained_hours ?? 0) + (r.anomaly_sequence_weather_explained_hours ?? 0);
+  if (!alerts || r.anomaly_iforest_weather_explained_hours == null || !explained) return <span className="muted">—</span>;
+  return <span className={explained >= alerts ? 'pill pill-weather' : 'pill'} title={`${explained} h d'alerte sur ${alerts} expliquées par le gros temps`}>
+    <span aria-hidden="true">☁︎</span> {fmtCount(explained)} h
+  </span>;
+}
+
 function listsLabel(r: VesselProfile): string {
   const parts = [];
   if (r.sanction_matches) parts.push(`sanction${r.russia_regime_designation ? ' (régime russe)' : ''}`);
@@ -131,24 +157,50 @@ function listsLabel(r: VesselProfile): string {
   return parts.join(' · ') || '—';
 }
 
+/** Headline numbers of the vessel over the window: alerts, weather, evidence. */
+function VesselSummary({ profile: p }: { profile: VesselProfile }) {
+  const alerts = p.anomaly_iforest_alert_hours + p.anomaly_sequence_alert_hours;
+  const explained = (p.anomaly_iforest_weather_explained_hours ?? 0) + (p.anomaly_sequence_weather_explained_hours ?? 0);
+  return <div className="stat-row compact">
+    <StatTile label="Heures d'alerte ML" value={fmtCount(alerts)} hint={`forêt ${fmtCount(p.anomaly_iforest_alert_hours)} · séquence ${fmtCount(p.anomaly_sequence_alert_hours)}`} />
+    <StatTile label="Hors météo" value={fmtCount(Math.max(0, alerts - explained))} hint="alertes que le gros temps n'explique pas" />
+    <StatTile label="Gros temps rencontré" value={p.rough_weather_hours == null ? '—' : `${fmtCount(p.rough_weather_hours)} h`}
+              hint={`rafales max ${fmtDecimal(p.wind_gusts_max_ms)} m/s · vagues max ${fmtDecimal(p.wave_height_max_m)} m`} />
+    <StatTile label="Jours observés" value={fmtCount(p.days_observed)} hint={`du ${p.window_start} au ${p.window_end}`} />
+  </div>;
+}
+
 function VesselEvidence({ mmsi, onClose, onShowOnMap }: { mmsi: number; onClose: () => void; onShowOnMap: (mmsi: number) => void }) {
   const [detail, setDetail] = useState<VesselDetail | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const top = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
+    top.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
     setDetail(null);
     getVesselDetail(mmsi).then(setDetail).catch(err => setError(err.message));
   }, [mmsi]);
 
-  return <div>
+  return <div ref={top}>
     <button className="close" aria-label="Fermer" onClick={onClose}>×</button>
     <h2>Navire {mmsi} — preuves</h2>
     <p className="sub"><button className="link" onClick={() => onShowOnMap(mmsi)}>Voir sur la carte (temps réel)</button></p>
     {error && <div className="notice">{error}</div>}
     {detail && <>
-      <h3>Pourquoi le modèle le juge inhabituel (SHAP)</h3>
-      {parseTopFeatures(detail.profile.anomaly_top_features).length === 0 ? <p className="empty">Pas d'alerte ML ou pas de modèle épinglé.</p> :
-        <ul className="plain">{parseTopFeatures(detail.profile.anomaly_top_features).map(f =>
-          <li key={f.feature}>{f.feature} = {fmtDecimal(f.value)} <span className="sub">(contribution {fmtDecimal(f.contribution)})</span></li>)}</ul>}
+      <VesselSummary profile={detail.profile} />
+      <div className="explain-grid">
+        <Explanation title="Isolation Forest" measure="contribution SHAP" raw={detail.profile.anomaly_top_features}
+                     alertHours={detail.profile.anomaly_iforest_alert_hours}
+                     weatherHours={detail.profile.anomaly_iforest_weather_explained_hours}
+                     empty="Pas d'alerte de la forêt, ou pas de modèle épinglé." />
+        <Explanation title="Modèle de séquence (24 h)" measure="erreur de reconstruction" raw={detail.profile.anomaly_sequence_top_features}
+                     alertHours={detail.profile.anomaly_sequence_alert_hours}
+                     weatherHours={detail.profile.anomaly_sequence_weather_explained_hours}
+                     empty="Pas d'alerte de séquence, ou pas de modèle de séquence épinglé." />
+      </div>
+
+      <h3>Heures d'alerte par jour</h3>
+      <p className="sub">Une alerte est « expliquée par la météo » quand sa variable principale est une manœuvre (cap, vitesse) et que l'heure est de gros temps (vent, rafales, vagues ou houle au-delà du 95ᵉ centile). Elle reste visible : c'est un contexte, pas un effacement.</p>
+      <AlertHoursChart days={alertDays(detail.scores)} />
 
       <h3>Correspondances avec les listes</h3>
       {detail.matches.length === 0 ? <p className="empty">Aucune.</p> :

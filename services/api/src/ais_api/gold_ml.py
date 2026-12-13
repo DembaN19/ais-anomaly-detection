@@ -20,6 +20,14 @@ GOLD_ML_UNAVAILABLE = "Gold ML pas encore calculé : lancer le pipeline DMA (run
 
 # Sort keys of the vessel list -> SQL expression (whitelist: never interpolate user input).
 VESSEL_ORDERS = {
+    # Alert hours the rough weather does not explain (columns absent before the weather context
+    # read as zero), then the forest score.
+    "unexplained": (
+        "anomaly_iforest_alert_hours + anomaly_sequence_alert_hours"
+        " - coalesce(anomaly_iforest_weather_explained_hours, 0)"
+        " - coalesce(anomaly_sequence_weather_explained_hours, 0) desc,"
+        " coalesce(anomaly_iforest_max, -1) desc"
+    ),
     "anomaly": "coalesce(anomaly_iforest_max, -1) desc",
     "sequence": "coalesce(anomaly_sequence_max, -1) desc",
     "dark": "dark_hours_total desc",
@@ -38,7 +46,10 @@ select count(*) as days_total,
        max(model_versions) filter (where score_status = 'ok') as model_versions
 from {s}.dma_ingestion_manifest
 """
-KPI_DAILY_SQL = "select * from {s}.kpi_daily where day > current_date - :days order by day"
+# :days is cast: asyncpg would type it as a date, and date - date is an integer.
+KPI_DAILY_SQL = """
+select * from {s}.kpi_daily where day > current_date - cast(:days as integer) order by day
+"""
 KPI_SANCTIONS_SQL = "select * from {s}.kpi_sanctions order by nature, review_status, match_method"
 VESSEL_SQL = "select * from {s}.vessel_risk_profile where mmsi = :mmsi"
 MATCHES_SQL = """
@@ -53,19 +64,20 @@ where m.mmsi = :mmsi
 order by m.confidence desc
 """
 DARK_SQL = """
-select * from {s}.dark_events where mmsi = :mmsi and day > current_date - :days
+select * from {s}.dark_events where mmsi = :mmsi and day > current_date - cast(:days as integer)
 order by gap_start_ts desc limit 200
 """
 STS_SQL = """
 select * from {s}.sts_candidates where (mmsi_a = :mmsi or mmsi_b = :mmsi)
-  and day > current_date - :days order by start_ts desc limit 200
+  and day > current_date - cast(:days as integer) order by start_ts desc limit 200
 """
 IDENTITY_SQL = """
-select * from {s}.identity_events where mmsi = :mmsi and day > current_date - :days
+select * from {s}.identity_events where mmsi = :mmsi and day > current_date - cast(:days as integer)
 order by day desc limit 200
 """
 SCORES_SQL = """
-select * from {s}.vessel_scores_day where mmsi = :mmsi and day > current_date - :days
+select * from {s}.vessel_scores_day
+where mmsi = :mmsi and day > current_date - cast(:days as integer)
 order by day
 """
 

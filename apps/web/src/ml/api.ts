@@ -1,4 +1,4 @@
-import type { KpiDaily, KpiSanctions, MlStatus, VesselDetail, VesselOrder, VesselProfile } from './types';
+import type { DailyScore, FeatureExplanation, KpiDaily, KpiSanctions, MlStatus, VesselDetail, VesselOrder, VesselProfile } from './types';
 
 const API_URL = import.meta.env.VITE_API_URL ?? 'http://localhost:8000';
 
@@ -35,13 +35,54 @@ export async function getGoldMl(order: VesselOrder, days: number): Promise<GoldM
 
 export const getVesselDetail = (mmsi: number) => get<VesselDetail>(`/vessels/${mmsi}`);
 
-/** Parses the SHAP explanation stored as JSON (null or malformed -> empty list). */
-export function parseTopFeatures(raw: string | null): { feature: string; value: number | null; contribution: number }[] {
+/**
+ * Parses a model explanation stored as JSON: SHAP contributions of the forest or reconstruction
+ * errors of the sequence model, worst first (null or malformed -> empty list).
+ */
+export function parseTopFeatures(raw: string | null | undefined): FeatureExplanation[] {
   if (!raw) return [];
   try {
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((item): item is Record<string, unknown> => typeof item === 'object' && item !== null && typeof item.feature === 'string')
+      .map(item => ({
+        feature: item.feature as string,
+        value: typeof item.value === 'number' ? item.value : null,
+        weight: Math.abs(Number(item.contribution ?? item.error ?? 0)) || 0,
+      }));
   } catch {
     return [];
   }
+}
+
+/** Alert hours of one day, split by what the weather explains (chart and table rows). */
+export type AlertDay = {
+  day: string;
+  unexplained: number;
+  weather: number;
+  forest: number;
+  sequence: number;
+  roughHours: number | null;
+  gusts: number | null;
+  waves: number | null;
+};
+
+/** Daily alert hours of both models, split into unexplained and explained by rough weather. */
+export function alertDays(scores: DailyScore[]): AlertDay[] {
+  return scores.map(s => {
+    const forest = s.iforest_alert_hours ?? 0;
+    const sequence = s.sequence_alert_hours ?? 0;
+    const weather = (s.iforest_weather_explained_hours ?? 0) + (s.sequence_weather_explained_hours ?? 0);
+    return {
+      day: s.day,
+      unexplained: Math.max(0, forest + sequence - weather),
+      weather,
+      forest,
+      sequence,
+      roughHours: s.rough_weather_hours ?? null,
+      gusts: s.wind_gusts_max_ms ?? null,
+      waves: s.wave_height_max_m ?? null,
+    };
+  });
 }
