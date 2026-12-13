@@ -6,6 +6,11 @@ Plateforme data temps réel pour le suivi AIS dans la Corne de l'Afrique.
 
 ## Architecture
 
+Carte interactive de tout le code (composants, liens, parcours pas à pas : temps réel, dbt,
+traitement d'un jour DMA, backfill / quotidien / rescore, modèles, profil de risque) : ouvrir
+[`docs/architecture/explorer/index.html`](docs/architecture/explorer/index.html) dans un
+navigateur. Le contenu vient de `architecture.js`, seul fichier à modifier quand le code change.
+
 ```text
 AIS Provider / Fixture
         |
