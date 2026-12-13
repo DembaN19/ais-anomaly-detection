@@ -123,11 +123,12 @@ def test_a_model_of_another_zone_or_a_tampered_artifact_is_refused(history):
 
 
 @pytest.mark.parametrize("arch", sequence.ARCHITECTURES)
-def test_sequence_model_compares_weather_fusion_and_reloads_identically(history, arch):
+def test_sequence_model_learns_the_ais_behaviour_and_reloads_identically(history, arch):
     metadata = training.train_sequence(history, ZONE, f"s-{arch}", arch=arch, window=6, epochs=1)
-    assert {"ais_weather", "ais_only", "test_alert_jaccard"} <= set(metadata.metrics)
-    assert "weather_context_error_reduction" in metadata.metrics
+    assert metadata.feature_names == features.AIS_FEATURES
     assert metadata.params["targets"] == features.AIS_FEATURES
+    assert set(metadata.params["weather_thresholds"]) == set(weather_context.SEVERITY_FEATURES)
+    assert metadata.metrics["test_alert_rate"] is not None
     model = scoring.load_sequence(history.filesystem, history.root, "test_zone", f"s-{arch}")
     day = date(2025, 1, 7)
     today = read_parquet(history.filesystem, vessel_hour_key(history.root, day))
@@ -191,6 +192,22 @@ def test_sequence_windows_are_capped_per_day(history):
     split = Split(date(2025, 1, 2), date(2025, 1, 3))
     values, masks = training.load_windows(history, ZONE, split, names, window=6, seed=0)
     assert values.shape == (2 * ZONE.max_windows_per_day, 6, len(names))
+
+
+def test_drawn_window_ends_get_the_same_windows_as_building_them_all():
+    # Given two days of vessel-hours
+    rng = np.random.default_rng(0)
+    table = pa.concat_tables([_hours(date(2025, 1, 1), 3, rng), _hours(date(2025, 1, 2), 3, rng)])
+    names = features.AIS_FEATURES
+    every, every_masks, keys = sequence.build_windows(table, names, 6)
+    # When only some window ends are asked
+    drawn = {keys[3], keys[40], keys[100]}
+    values, masks, got = sequence.build_windows(table, names, 6, ends=drawn)
+    # Then they are built exactly as when every window is built
+    index = [keys.index(k) for k in got]
+    assert set(got) == drawn
+    np.testing.assert_array_equal(values, every[index])
+    np.testing.assert_array_equal(masks, every_masks[index])
 
 
 def test_training_matrix_has_the_sampled_rows_of_the_period_and_their_keys(history):
@@ -261,6 +278,38 @@ def test_rough_weather_is_relative_to_the_training_thresholds():
     assert limits["wind_gusts_max"] == pytest.approx(94.05)
     table = pa.table({"wind_gusts_max": [10.0, 99.0, None], "wave_height_mean": [1.0, 2.0, 3.0]})
     assert weather_context.rough(table, limits).tolist() == [False, True, False]
+
+
+def test_sequence_alerts_are_explained_and_crossed_with_the_weather(history):
+    # Given a sequence model and a day with an unusual vessel-hour
+    training.train_sequence(history, ZONE, "s1", window=6, epochs=1)
+    model = scoring.load_sequence(history.filesystem, history.root, "test_zone", "s1")
+    odd = _hours(date(2025, 1, 8), 3, np.random.default_rng(5), odd=True)
+    # When the day is scored
+    scores = scoring.score_day("test_zone", odd, None, None, model)
+    rows = scores.to_pylist()
+    # Then each alert names the features it reconstructs worst, and is crossed with the weather
+    alerts = [r for r in rows if r["sequence_alert"]]
+    assert alerts and rows[0]["sequence_alert"]
+    first = json.loads(rows[0]["sequence_top_features"])
+    assert len(first) == 3 and first[0]["feature"] in features.AIS_FEATURES
+    assert first[0]["error"] >= first[1]["error"] >= first[2]["error"]
+    assert all(r["rough_weather"] is not None for r in rows)
+    assert all((r["sequence_top_features"] is None) == (not r["sequence_alert"]) for r in rows)
+    assert all((r["sequence_weather_explained"] is None) == (not r["sequence_alert"])
+               for r in rows)  # fmt: skip
+    summary = scoring.vessel_day_scores(scores).to_pylist()
+    assert all(r["sequence_weather_explained_hours"] <= r["sequence_alert_hours"]
+               for r in summary)  # fmt: skip
+
+
+def test_vessel_summary_reads_score_files_written_before_the_sequence_explanation():
+    old = pa.table({f.name: pa.nulls(1, f.type) for f in scoring.SCORE_SCHEMA
+                    if not f.name.startswith("sequence_top")
+                    and f.name != "sequence_weather_explained"})  # fmt: skip
+    old = old.set_column(0, "mmsi", pa.array([1], pa.int64()))
+    (row,) = scoring.vessel_day_scores(old).to_pylist()
+    assert row["sequence_weather_explained_hours"] == 0
 
 
 def test_scores_mark_the_alerts_the_weather_explains(history):

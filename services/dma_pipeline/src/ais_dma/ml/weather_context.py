@@ -1,9 +1,10 @@
 """Weather as the context of a behaviour, never as an anomaly by itself.
 
 A course or speed change in rough weather may be a legitimate avoidance of the weather: the
-anomaly models learn the vessel behaviour (the Isolation Forest on the AIS features only, the
-sequence model reconstructs the AIS features with the weather as input context), and an alert
-led by a manoeuvre in rough weather is marked as explicable by the weather. It is kept and
+anomaly models learn the vessel behaviour on the AIS features only, and their alerts are crossed
+with the weather afterwards: an alert led by a manoeuvre (its first explaining feature: SHAP for
+the Isolation Forest, worst reconstructed feature for the sequence model) in rough weather is
+marked as explicable by the weather. It is kept and
 shown, as a separate dimension, never deleted.
 
 Rough weather is relative to the zone: an hour is rough when one of its weather values reaches
@@ -70,7 +71,7 @@ def rough(table: pa.Table, limits: dict[str, float]) -> np.ndarray:
 
 
 def leading_feature(explanation: str | None) -> str | None:
-    """Feature with the largest contribution of an Isolation Forest explanation (JSON)."""
+    """First feature of an alert explanation (JSON list, the strongest first)."""
     if not explanation:
         return None
     items = json.loads(explanation)

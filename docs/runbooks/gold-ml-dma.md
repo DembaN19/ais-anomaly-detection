@@ -205,6 +205,7 @@ Entraînement (DAG manuel `ais_ml_training`, ou CLI) — il ne change **jamais**
 quotidien utilise :
 
 ```bash
+cli evaluate-models --zone danish_waters                          # quel modèle ? (DAG ais_ml_model_selection)
 cli train-iforest  --zone danish_waters --version if-2026-12-06   # AIS seul
 cli train-sequence --zone danish_waters --version seq-2026-12-06 --arch lstm   # ou attention
 cli models --zone danish_waters
@@ -226,13 +227,41 @@ cli models --zone danish_waters
   (`iforest_weather_explained_hours` par navire et par jour). La destination déclarée n'est pas
   encore prise en compte (absente de Gold).
 - Séquences : fenêtres de 24 h se terminant à l'heure notée (jamais d'heure future), heures
-  absentes masquées ; LSTM-AE ou encodeur à attention. Le modèle reçoit l'AIS et la météo mais
-  ne reconstruit (et ne note) que l'AIS : il apprend le comportement normal compte tenu de la
-  météo. Il est comparé au même modèle sans météo, sur les mêmes fenêtres et les mêmes cibles
-  (`metrics.ais_only`, `test_alert_jaccard`, `weather_context_error_reduction` : baisse
-  relative de l'erreur de validation apportée par le contexte météo).
+  absentes masquées ; LSTM-AE ou encodeur à attention, sur les variables AIS seules. Chaque
+  alerte est expliquée par les 3 variables de sa dernière heure les plus mal reconstruites
+  (`sequence_top_features`), puis croisée avec la météo comme celles de l'Isolation Forest :
+  menée par une manœuvre par gros temps, elle est marquée `sequence_weather_explained`
+  (`sequence_weather_explained_hours` par navire et par jour). La météo en entrée du modèle
+  (version `v2`, `--weather-input` pour comparer) donnait une erreur plus haute que l'AIS seul.
+- Fenêtres d'entraînement : les fins de fenêtre (500 par jour) sont tirées d'abord, puis seules
+  leurs fenêtres sont construites (quelques minutes, contre 1 h 30 quand toutes les fenêtres du
+  jour étaient construites puis tirées).
 - **Aucune vérité terrain** : les métriques sont des stabilités, taux d'alerte et erreurs de
   reconstruction, jamais une précision. Un score élevé signifie « inhabituel », pas « illicite ».
+
+### Choisir un modèle sans vérité terrain (`evaluate-models`)
+
+Les trois candidats (Isolation Forest, LSTM, attention) sont comparés sur les **mêmes
+fenêtres** des périodes d'entraînement et de validation ; la période de test n'est jamais lue
+(elle ne sert qu'au rapport du modèle retenu, par `train-*`).
+
+1. **Validation croisée temporelle à fenêtre croissante** (4 plis par défaut) : la première
+   moitié de la période est toujours apprise, la seconde est coupée en blocs consécutifs ; chaque
+   bloc est évalué par un modèle appris sur tous les jours d'avant, jamais sur le passé (pas de
+   validation croisée aléatoire : des heures voisines d'un même navire seraient des deux côtés).
+2. **Anomalies injectées** dans la dernière heure de 10 % des fenêtres du bloc, à hauteur du
+   99,5e centile des heures d'entraînement : pic de vitesse, saut de position, coupure AIS,
+   manœuvre brusque, et arrêt brutal en pleine route (normal pour une heure seule, anormal au
+   vu des heures d'avant : seul un modèle de séquences peut le voir). Par type et en moyenne :
+   AUC ROC, précision moyenne (AP) et rappel à 1 % de fausses alertes.
+3. **Stabilité** : le dernier pli est réappris avec une autre graine ; corrélation de rang des
+   scores et recouvrement (Jaccard) du 1 % d'alertes.
+
+Règle de choix : les candidats stables (Spearman ≥ 0,8) dont l'AP moyenne est à moins d'une
+erreur-type de la meilleure ; parmi eux, le plus simple (Isolation Forest, puis LSTM, puis
+attention). Rapport : `ml_artifacts/<zone>/reports/model-selection/<date>.json` et MLflow (run
+`model-selection`). Limite : les anomalies injectées sont celles qu'on sait décrire ; un modèle
+bon sur elles n'est pas forcément bon sur des comportements inconnus.
 
 Artefacts : `ml_artifacts/<zone>/<modèle>/<version>/` (fichier du modèle + `metadata.json` :
 ordre des features, seuil, périodes, empreinte des données, versions des bibliothèques,

@@ -3,16 +3,18 @@
 A window is the ``window`` hours of one vessel ending at the hour being scored, so the score
 of hour h only uses hours <= h. Hours without messages are zero-filled and flagged by a mask
 channel; the loss ignores them. The score of a window is the reconstruction error of its
-last hour (the one being scored), on the target features only. The weather is an input
-context, never a target: the model learns the vessel behaviour given the weather, so a storm
-alone is not an anomaly (``weather_context``). Two inputs are compared on the same windows and
-the same AIS targets: AIS only, and AIS + weather context; attention is the alternative
-encoder. Scaling statistics are learnt on the training period only and stored with the model.
+last hour (the one being scored), on the target features only (the AIS behaviour). The
+weather is never a target: by default the model reads the AIS features only, and its alerts
+are crossed with the weather afterwards (``weather_context``): an alert led by a manoeuvre in
+rough weather is marked as explicable. Each alert is explained by the features of its last hour
+that the model reconstructs worst. Attention is the alternative encoder. Scaling statistics are
+learnt on the training period only and stored with the model.
 """
 
 from __future__ import annotations
 
 import io
+import json
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
@@ -47,7 +49,11 @@ class Scaler:
 
 
 def build_windows(
-    table: pa.Table, feature_names: list[str], window: int, hours: list[datetime] | None = None
+    table: pa.Table,
+    feature_names: list[str],
+    window: int,
+    hours: list[datetime] | None = None,
+    ends: set[tuple[int, datetime]] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, list[tuple[int, datetime]]]:
     """Windows of ``window`` hours ending at each observed hour of each vessel.
 
@@ -56,6 +62,7 @@ def build_windows(
         feature_names: Feature columns, in order.
         window: Window length in hours.
         hours: If given, only windows ending at these hours are built (the scored day).
+        ends: If given, only windows ending at these (mmsi, hour) are built (training sample).
 
     Returns:
         Values (n, window, f) with NaN for absent hours, mask (n, window) of present hours,
@@ -72,6 +79,8 @@ def build_windows(
         series = by_vessel[mmsi]
         for end in sorted(series):
             if wanted is not None and end not in wanted:
+                continue
+            if ends is not None and (mmsi, end) not in ends:
                 continue
             steps = [end - timedelta(hours=window - 1 - k) for k in range(window)]
             block = [series.get(step, [None] * width) for step in steps]
@@ -169,18 +178,57 @@ class SequenceModel:
         """Positions of the reconstructed features among the inputs."""
         return [self.feature_names.index(name) for name in self.targets]
 
-    def score(self, values: np.ndarray, masks: np.ndarray) -> np.ndarray:
-        """Reconstruction error of the last hour of each window (mean over its targets)."""
+    def errors(self, values: np.ndarray, masks: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Squared error of each target on the last hour of each window, and its weight.
+
+        Returns:
+            Errors and weights (n, targets); a weight is 0 where the value is absent.
+        """
         import torch
 
         if len(values) == 0:
-            return np.zeros(0)
+            empty = np.zeros((0, len(self.targets)))
+            return empty, empty
         x, target, weights = _inputs(values, masks, self.scaler, self.target_index)
         self.module.eval()
         with torch.no_grad():
             error = (self.module(x) - target) ** 2 * weights
-        last, last_w = error[:, -1, :], weights[:, -1, :]
-        return (last.sum(dim=1) / last_w.sum(dim=1).clamp(min=1.0)).numpy().astype(np.float64)
+        return error[:, -1, :].numpy(), weights[:, -1, :].numpy()
+
+    def score(self, values: np.ndarray, masks: np.ndarray) -> np.ndarray:
+        """Reconstruction error of the last hour of each window (mean over its targets)."""
+        if len(values) == 0:
+            return np.zeros(0)
+        error, weights = self.errors(values, masks)
+        total = error.astype(np.float32).sum(axis=1)
+        return (total / np.maximum(weights.sum(axis=1), 1.0)).astype(np.float64)
+
+    def explain(self, values: np.ndarray, masks: np.ndarray, top: int = 3) -> list[str]:
+        """Features of the last hour the model reconstructs worst, for each window.
+
+        Args:
+            values: Windows (n, window, f), NaN where absent.
+            masks: Present hours (n, window).
+            top: Number of features kept per window.
+
+        Returns:
+            One JSON string per window: ``[{"feature", "value", "error"}, ...]``, worst first
+            (same shape as the Isolation Forest explanation, ``weather_context`` reads both).
+        """
+        error, _ = self.errors(values, masks)
+        result = []
+        for k, row in enumerate(error):
+            order = np.argsort(-row, kind="stable")[:top]
+            items = []
+            for i in order:
+                raw = values[k, -1, self.target_index[i]]
+                items.append({
+                    "feature": self.targets[i],
+                    "value": None if np.isnan(raw) else round(float(raw), 4),
+                    "error": round(float(row[i]), 4),
+                })  # fmt: skip
+            result.append(json.dumps(items))
+        return result
 
 
 def fit(

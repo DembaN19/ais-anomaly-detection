@@ -116,11 +116,22 @@ def _models_command(ctx: pipeline.Context, args: argparse.Namespace) -> int:
                 print(model, version, metadata.created_at, f"threshold={metadata.threshold:.4g}")
         return 0
     zone = load_zone(zone_id)
+    if args.command == "evaluate-models":
+        report = training.evaluate_models(ctx, zone, args.folds, args.window, args.epochs)
+        summaries = {name: c["summary"] for name, c in report["candidates"].items()}
+        print(json.dumps({"summary": summaries, "choice": report["choice"]}, indent=2))
+        return 0
     if args.command == "train-iforest":
         metadata = training.train_iforest(ctx, zone, args.version, args.weather_input)
     else:
         metadata = training.train_sequence(
-            ctx, zone, args.version, args.arch, args.window, args.epochs
+            ctx,
+            zone,
+            args.version,
+            args.arch,
+            args.window,
+            args.epochs,
+            with_weather=args.weather_input,
         )
     print(json.dumps(metadata.metrics, indent=2, default=str))
     return 0
@@ -167,6 +178,19 @@ def main(argv: list[str] | None = None) -> int:
     train_seq.add_argument("--arch", choices=("lstm", "attention"), default="lstm")
     train_seq.add_argument("--window", type=int, default=24)
     train_seq.add_argument("--epochs", type=int, default=5)
+    train_seq.add_argument(
+        "--weather-input",
+        action="store_true",
+        help="also give the weather as input context (comparison only: higher error in v2)",
+    )
+    compare = sub.add_parser(
+        "evaluate-models",
+        help="compare Isolation Forest, LSTM and attention (temporal CV, injected anomalies)",
+    )
+    compare.add_argument("--zone", default=None, help="default: DMA_MODEL_ZONE")
+    compare.add_argument("--folds", type=int, default=4)
+    compare.add_argument("--window", type=int, default=24)
+    compare.add_argument("--epochs", type=int, default=5)
     models = sub.add_parser("models", help="list the stored model versions of a zone")
     models.add_argument("--zone", default=None)
     rescore = sub.add_parser("rescore", help="score days again with the pinned versions")
@@ -207,7 +231,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "daily":
         print(pipeline.daily(ctx, args.date or _yesterday(), ChildProcessDayRunner()))
         return 0
-    if args.command in {"train-iforest", "train-sequence", "models"}:
+    if args.command in {"train-iforest", "train-sequence", "models", "evaluate-models"}:
         return _models_command(ctx, args)
     if args.command == "rescore":
         result = pipeline.rescore(

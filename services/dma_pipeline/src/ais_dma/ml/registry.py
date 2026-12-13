@@ -88,6 +88,27 @@ def save(
     return directory
 
 
+def save_report(
+    filesystem: fs.FileSystem, root: str, zone_id: str, name: str, report: dict[str, Any]
+) -> str:
+    """Store a comparison report of a zone (JSON, named after its creation time).
+
+    Args:
+        filesystem: Store.
+        root: Store root.
+        zone_id: Zone of the report.
+        name: Kind of report (folder), e.g. "model-selection".
+        report: JSON-serialisable content with a ``created_at``.
+
+    Returns:
+        The path written.
+    """
+    stamp = str(report["created_at"]).replace(":", "-")
+    path = f"{root}/ml_artifacts/{zone_id}/reports/{name}/{stamp}.json"
+    _write(filesystem, path, json.dumps(report, indent=2, default=str).encode())
+    return path
+
+
 def load(
     filesystem: fs.FileSystem, root: str, zone_id: str, model: str, version: str
 ) -> tuple[ArtifactMetadata, bytes]:

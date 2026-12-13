@@ -102,6 +102,36 @@ def _log(metadata: ArtifactMetadata, model_bytes: bytes) -> str:
         return run.info.run_id
 
 
+def log_report(zone_id: str, name: str, report: dict[str, Any]) -> str | None:
+    """Log a comparison report as an MLflow run (metrics per candidate, report as artifact).
+
+    Args:
+        zone_id: Zone of the report.
+        name: Kind of report, also the run name.
+        report: Output of ``evaluation.evaluate`` (``candidates``, ``choice``).
+
+    Returns:
+        The MLflow run id, or None when MLflow is disabled or unreachable.
+    """
+    if not enabled():
+        return None
+    try:
+        import mlflow
+
+        mlflow.set_experiment(f"{EXPERIMENT_PREFIX}/{zone_id}")
+        with mlflow.start_run(run_name=name) as run:
+            chosen = report.get("choice", {}).get("chosen")
+            mlflow.set_tags({"zone_id": zone_id, "report": name, "chosen": str(chosen)})
+            for candidate, entry in report.get("candidates", {}).items():
+                summary = entry.get("summary") or {}
+                mlflow.log_metrics(_flat_metrics(summary, f"{candidate}."))
+            mlflow.log_dict(report, f"{name}.json")
+            return run.info.run_id
+    except Exception as exc:  # the report is already stored, MLflow only documents it
+        logger.warning("MLflow logging of the %s report failed: %s", name, exc)
+        return None
+
+
 def _register(mlflow: Any, metadata: ArtifactMetadata, source: str, run_id: str) -> None:
     """Add a version to the registered model ``<zone>-<model>`` (created on first use).
 

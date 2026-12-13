@@ -4,9 +4,10 @@ from airflow.providers.standard.operators.bash import BashOperator
 from airflow.sdk import DAG
 
 # Manual: trains new versions of the Gold ML models of a zone (Isolation Forest, then the
-# sequence autoencoder compared with and without weather). Training never changes what the
-# daily pipeline scores with: pin a version (DMA_IFOREST_VERSION / DMA_SEQUENCE_VERSION) after
-# reading its metrics, then run `cli rescore` (docs/runbooks/gold-ml-dma.md).
+# sequence autoencoder, both on the AIS behaviour; their alerts are crossed with the weather
+# when scoring). Training never changes what the daily pipeline scores with: pin a version
+# (DMA_IFOREST_VERSION / DMA_SEQUENCE_VERSION) after reading its metrics, then run
+# `cli rescore` (docs/runbooks/gold-ml-dma.md).
 CLI = "cd /opt/ais && python -m services.dma_pipeline.src.ais_dma.cli"
 
 with DAG(
