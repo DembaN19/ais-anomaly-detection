@@ -10,6 +10,7 @@ prediction before anything is scored.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -44,6 +45,14 @@ class ArtifactMetadata:
     reference_outputs: list[float]
     libraries: dict[str, str] = field(default_factory=dict)
     created_at: str = field(default_factory=lambda: datetime.now(UTC).isoformat())
+    # SHA-256 of the model file, checked before deserialising it (None: written before v2 of
+    # the registry, accepted only when no digest is required).
+    model_sha256: str | None = None
+
+
+def digest(content: bytes) -> str:
+    """SHA-256 of a serialised model, in hexadecimal."""
+    return hashlib.sha256(content).hexdigest()
 
 
 def artifact_dir(root: str, zone_id: str, model: str, version: str) -> str:
@@ -83,6 +92,7 @@ def save(
     directory = artifact_dir(root, metadata.zone_id, metadata.model, metadata.version)
     if exists(filesystem, f"{directory}/{METADATA}"):
         raise ArtifactError(f"{directory} already exists: versions are immutable")
+    metadata.model_sha256 = digest(model_bytes)
     _write(filesystem, f"{directory}/{metadata.model_file}", model_bytes)
     _write(filesystem, f"{directory}/{METADATA}", json.dumps(metadata.__dict__, indent=2).encode())
     return directory
@@ -110,21 +120,47 @@ def save_report(
 
 
 def load(
-    filesystem: fs.FileSystem, root: str, zone_id: str, model: str, version: str
+    filesystem: fs.FileSystem,
+    root: str,
+    zone_id: str,
+    model: str,
+    version: str,
+    expected_sha256: str | None = None,
+    require_digest: bool = False,
 ) -> tuple[ArtifactMetadata, bytes]:
-    """Read a model version.
+    """Read a model version and check its integrity before anyone deserialises it.
+
+    A model file is code to its loader (joblib is pickle): it is accepted only if its SHA-256
+    matches the one recorded at training and, when given, the one pinned in the configuration
+    (DMA_*_SHA256), which an attacker with write access to the object store cannot change.
+
+    Args:
+        filesystem: Store.
+        root: Store root.
+        zone_id: Zone of the model.
+        model: Model name.
+        version: Version to read.
+        expected_sha256: Digest pinned in the configuration, if any.
+        require_digest: Refuse a version without a pinned digest (production).
 
     Returns:
         Its metadata and the serialised model.
 
     Raises:
-        ArtifactError: If the version does not exist.
+        ArtifactError: If the version does not exist or fails an integrity check.
     """
     directory = artifact_dir(root, zone_id, model, version)
     if not exists(filesystem, f"{directory}/{METADATA}"):
         raise ArtifactError(f"{directory}: no such model version")
+    if require_digest and not expected_sha256:
+        raise ArtifactError(f"{model} {version}: no pinned SHA-256, refused (DMA_*_SHA256)")
     metadata = ArtifactMetadata(**json.loads(_read(filesystem, f"{directory}/{METADATA}")))
-    return metadata, _read(filesystem, f"{directory}/{metadata.model_file}")
+    content = _read(filesystem, f"{directory}/{metadata.model_file}")
+    actual = digest(content)
+    for label, wanted in (("recorded", metadata.model_sha256), ("pinned", expected_sha256)):
+        if wanted and wanted.lower() != actual:
+            raise ArtifactError(f"{model} {version}: SHA-256 differs from the {label} one")
+    return metadata, content
 
 
 def list_versions(filesystem: fs.FileSystem, root: str, zone_id: str, model: str) -> list[str]:

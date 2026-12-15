@@ -18,6 +18,7 @@ import numpy as np
 import pyarrow as pa
 
 from services.dma_pipeline.src.ais_dma.ml import (
+    cleaning,
     features,
     iforest,
     registry,
@@ -64,9 +65,18 @@ class LoadedModel:
     model: Any
 
 
-def load_iforest(filesystem: Any, root: str, zone_id: str, version: str) -> LoadedModel:
+def load_iforest(
+    filesystem: Any,
+    root: str,
+    zone_id: str,
+    version: str,
+    expected_sha256: str | None = None,
+    require_digest: bool = False,
+) -> LoadedModel:
     """Load and check a pinned Isolation Forest version."""
-    metadata, content = registry.load(filesystem, root, zone_id, iforest.MODEL_NAME, version)
+    metadata, content = registry.load(
+        filesystem, root, zone_id, iforest.MODEL_NAME, version, expected_sha256, require_digest
+    )
     _check(metadata, zone_id)
     pipeline = iforest.loads(content)
     reference = np.array(metadata.reference_inputs, dtype=np.float64).reshape(
@@ -77,9 +87,18 @@ def load_iforest(filesystem: Any, root: str, zone_id: str, version: str) -> Load
     return LoadedModel(metadata, pipeline)
 
 
-def load_sequence(filesystem: Any, root: str, zone_id: str, version: str) -> LoadedModel:
+def load_sequence(
+    filesystem: Any,
+    root: str,
+    zone_id: str,
+    version: str,
+    expected_sha256: str | None = None,
+    require_digest: bool = False,
+) -> LoadedModel:
     """Load and check a pinned sequence autoencoder version."""
-    metadata, content = registry.load(filesystem, root, zone_id, sequence.MODEL_NAME, version)
+    metadata, content = registry.load(
+        filesystem, root, zone_id, sequence.MODEL_NAME, version, expected_sha256, require_digest
+    )
     _check(metadata, zone_id)
     params = metadata.params
     model = sequence.loads(
@@ -103,6 +122,8 @@ def _iforest_columns(model: LoadedModel, today: pa.Table) -> dict[str, list]:
     """Scores, alerts and SHAP explanations (alerts only) of the day's rows."""
     names = model.metadata.feature_names
     x = features.to_matrix(today, names)
+    if cleaning.applies(model.metadata.params):
+        x = cleaning.correct(x, names)
     scores = iforest.anomaly_score(model.model, x) if len(x) else np.zeros(0)
     alerts = scores >= model.metadata.threshold
     explanations: list[str | None] = [None] * len(x)
@@ -152,6 +173,8 @@ def _sequence_columns(
     values, masks, keys = sequence.build_windows(
         history, model.metadata.feature_names, window, hours
     )
+    if cleaning.applies(model.metadata.params):
+        values = cleaning.correct(values, model.metadata.feature_names)
     window_scores = model.model.score(values, masks)
     threshold = model.metadata.threshold
     flagged = np.flatnonzero(window_scores >= threshold)

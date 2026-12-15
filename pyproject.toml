@@ -19,11 +19,10 @@ dependencies = [
   "alembic>=1.16,<2",
   "structlog>=25,<26",
   "prometheus-client>=0.22,<1",
-  "orjson>=3.10,<4",
   "tenacity>=9,<10",
   "shapely>=2.0,<3",
   "httpx>=0.28,<1",
-  "pyarrow>=18,<22",
+  "pyarrow>=23.0.1,<24",
   "websockets>=15,<16"
 ]
 

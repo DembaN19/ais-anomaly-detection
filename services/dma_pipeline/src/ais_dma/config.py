@@ -13,7 +13,8 @@ from dataclasses import dataclass
 from datetime import date
 
 DEFAULT_START = date(2025, 1, 1)
-DMA_BUCKET_URL = "http://aisdata.ais.dk.s3.eu-central-1.amazonaws.com"
+# Path-style HTTPS: the bucket name has dots, so the virtual-host name fails TLS validation.
+DMA_BUCKET_URL = "https://s3.eu-central-1.amazonaws.com/aisdata.ais.dk"
 # Declared AIS types never taken as STS candidates: tugs, pilots, fishing, rescue, harbour and
 # offshore service, leisure. The type is declared, not checked against a registry.
 SERVICE_SHIP_TYPES = (
@@ -52,6 +53,25 @@ def _bbox(
     if len(numbers) != 4:
         raise ValueError(f"DMA_WEATHER_BBOX needs 4 numbers, got {value!r}")
     return numbers  # type: ignore[return-value]
+
+
+def _secure_url(url: str | None, allow_http: str | None) -> str | None:
+    """The archive URL, refused in clear HTTP unless DMA_ALLOW_HTTP=true (local test servers).
+
+    Args:
+        url: DMA_BASE_URL or the default.
+        allow_http: Value of DMA_ALLOW_HTTP.
+
+    Returns:
+        The URL unchanged.
+
+    Raises:
+        ValueError: If the URL is plain HTTP and HTTP is not allowed: the training data could
+            be altered in transit.
+    """
+    if url and url.lower().startswith("http://") and (allow_http or "").lower() != "true":
+        raise ValueError(f"DMA_BASE_URL must use https ({url}); DMA_ALLOW_HTTP=true for a test")
+    return url
 
 
 @dataclass(frozen=True)
@@ -116,6 +136,9 @@ class DmaSettings:
         model_zone: Zone whose models score the days (``config/ml/zones/<zone>.json``).
         iforest_version: Pinned Isolation Forest version, None to skip it.
         sequence_version: Pinned sequence-model version, None to skip it.
+        iforest_sha256: SHA-256 of the pinned forest file (``cli models`` prints it).
+        sequence_sha256: SHA-256 of the pinned sequence-model file.
+        require_model_digest: Refuse a pinned version without its SHA-256 (production).
     """
 
     base_url: str | None = DMA_BUCKET_URL
@@ -163,6 +186,9 @@ class DmaSettings:
     risk_window_days: int = 30
     iforest_version: str | None = None
     sequence_version: str | None = None
+    iforest_sha256: str | None = None
+    sequence_sha256: str | None = None
+    require_model_digest: bool = False
 
     @classmethod
     def from_env(cls) -> DmaSettings:
@@ -174,7 +200,7 @@ class DmaSettings:
         env = os.environ.get
         defaults = cls()
         return cls(
-            base_url=env("DMA_BASE_URL") or defaults.base_url,
+            base_url=_secure_url(env("DMA_BASE_URL") or defaults.base_url, env("DMA_ALLOW_HTTP")),
             archive_pattern=env("DMA_ARCHIVE_PATTERN", defaults.archive_pattern),
             legacy_pattern=env("DMA_ARCHIVE_LEGACY_PATTERN", defaults.legacy_pattern),
             legacy_until=_optional_date(env("DMA_ARCHIVE_LEGACY_UNTIL"), defaults.legacy_until),
@@ -245,6 +271,9 @@ class DmaSettings:
             risk_window_days=int(env("DMA_RISK_WINDOW_DAYS", defaults.risk_window_days)),
             iforest_version=env("DMA_IFOREST_VERSION") or None,
             sequence_version=env("DMA_SEQUENCE_VERSION") or None,
+            iforest_sha256=env("DMA_IFOREST_SHA256") or None,
+            sequence_sha256=env("DMA_SEQUENCE_SHA256") or None,
+            require_model_digest=env("DMA_REQUIRE_MODEL_DIGEST", "false").lower() == "true",
             weather_refresh_days=int(
                 env("DMA_WEATHER_REFRESH_DAYS", defaults.weather_refresh_days)
             ),

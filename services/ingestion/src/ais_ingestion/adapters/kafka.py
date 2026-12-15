@@ -1,4 +1,5 @@
 import json
+from typing import Any
 
 from aiokafka import AIOKafkaProducer
 
@@ -6,10 +7,11 @@ from libs.ais_common.schemas import AISPosition
 
 
 class KafkaPublisher:
-    def __init__(self, bootstrap_servers: str, topic: str):
+    def __init__(self, bootstrap_servers: str, topic: str, auth: dict[str, Any] | None = None):
         self.topic = topic
         self.producer = AIOKafkaProducer(
             bootstrap_servers=bootstrap_servers,
+            **(auth or {}),
             acks="all",
             enable_idempotence=True,
             compression_type="gzip",

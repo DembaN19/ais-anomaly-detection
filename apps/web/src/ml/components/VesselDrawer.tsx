@@ -5,6 +5,7 @@ import { alertSplit } from '../overview';
 import { NATURE_LABELS, type VesselDetail, type VesselProfile } from '../types';
 import { AlertHoursChart } from './AlertHoursChart';
 import { Explanation } from './Explanation';
+import { safeExternalUrl } from '../../endpoints';
 import { SignalBadges } from './VesselList';
 
 /** Headline numbers of the vessel over the window: alerts, weather, observation. */
@@ -94,7 +95,7 @@ function Evidence({ detail }: { detail: VesselDetail }) {
         <tbody>{detail.matches.map(m => <tr key={m.match_id}>
           <td>{NATURE_LABELS[m.nature] ?? m.nature}</td>
           <td>{m.authority}{m.designation_date ? ` · ${m.designation_date}` : ''}</td>
-          <td>{m.evidence_url ? <a href={m.evidence_url} target="_blank" rel="noreferrer">{m.list_name ?? '—'}</a> : m.list_name ?? '—'}
+          <td>{safeExternalUrl(m.evidence_url) ? <a href={safeExternalUrl(m.evidence_url)!} target="_blank" rel="noopener noreferrer">{m.list_name ?? '—'}</a> : m.list_name ?? '—'}
             {m.list_imo ? <span className="sub"> IMO {m.list_imo}</span> : null}</td>
           <td>{m.match_method}</td><td className="num">{fmtDecimal(m.confidence)}</td><td>{m.review_status}</td>
         </tr>)}</tbody></table>}

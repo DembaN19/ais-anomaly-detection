@@ -50,7 +50,9 @@ async def run() -> None:
 
     provider = build_provider(settings)
     logger.info("ingestion_started", provider=settings.ais_provider)
-    publisher = KafkaPublisher(settings.kafka_bootstrap_servers, settings.kafka_topic)
+    publisher = KafkaPublisher(
+        settings.kafka_bootstrap_servers, settings.kafka_topic, settings.kafka_auth
+    )
     await publisher.start()
     try:
         async for event in provider.stream():

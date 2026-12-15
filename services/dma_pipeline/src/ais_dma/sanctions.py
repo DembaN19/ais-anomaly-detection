@@ -111,7 +111,8 @@ def _match_row(vessel: dict, method: str, entry: dict) -> dict:
         "|".join(
             str(part) for part in
             (vessel["mmsi"], entry["source"], entry["dataset"], entry["entry_id"], method)
-        ).encode()
+        ).encode(),
+        usedforsecurity=False,
     ).hexdigest()  # fmt: skip
     return {
         "match_id": match_id,

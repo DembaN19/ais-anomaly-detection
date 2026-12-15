@@ -1,6 +1,7 @@
 import json
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
+from typing import Any
 
 import numpy as np
 import pyarrow as pa
@@ -11,6 +12,7 @@ from services.dma_pipeline.src.ais_dma import pipeline
 from services.dma_pipeline.src.ais_dma.io import exists, read_parquet, write_parquet
 from services.dma_pipeline.src.ais_dma.layout import scores_key, vessel_hour_key
 from services.dma_pipeline.src.ais_dma.ml import (
+    cleaning,
     features,
     registry,
     scoring,
@@ -45,6 +47,7 @@ def _hours(day: date, n_vessels: int, rng: np.random.Generator, odd: bool = Fals
         for hour in range(24):
             row = {name: float(rng.normal(10, 1)) for name in
                    features.AIS_FEATURES + features.WEATHER_FEATURES}  # fmt: skip
+            row["quality_flag_rate"] = 0.0  # a share of flagged positions: clean hours
             hour_ts = datetime(day.year, day.month, day.day, hour, tzinfo=UTC)
             row.update(mmsi=mmsi, latitude_mean=55.0, longitude_mean=11.0, ship_type="Cargo",
                        length=150.0, weather_missing_rate=0.0, feature_set_version="1",
@@ -120,6 +123,49 @@ def test_a_model_of_another_zone_or_a_tampered_artifact_is_refused(history):
     registry.save(history.filesystem, history.root, metadata, b"")
     with pytest.raises(registry.ArtifactError, match="feature set"):
         scoring.load_iforest(history.filesystem, history.root, "test_zone", "v3")
+
+
+def _swap_model_file(history: Any, content: bytes) -> None:
+    """Replace the stored forest file, as an attacker with write access to the store would."""
+    directory = registry.artifact_dir(history.root, "test_zone", "iforest", "v1")
+    with history.filesystem.open_output_stream(f"{directory}/model.joblib") as sink:
+        sink.write(content)
+
+
+@pytest.mark.parametrize(
+    ("tamper", "pinned", "required", "error"),
+    [
+        (True, None, False, "differs from the recorded"),
+        (False, "0" * 64, False, "differs from the pinned"),
+        (False, None, True, "no pinned SHA-256"),
+    ],
+    ids=["file-replaced", "wrong-pin", "pin-required"],
+)
+def test_a_model_file_is_checked_before_it_is_deserialised(
+    history, tamper: bool, pinned: str | None, required: bool, error: str
+) -> None:
+    # Given a trained forest, its file possibly replaced in the store (e.g. a pickle payload)
+    training.train_iforest(history, ZONE, "v1")
+    if tamper:
+        _swap_model_file(history, b"cos\nsystem\n(S'echo pwned'\ntR.")
+    # When it is loaded with or without a pinned digest
+    # Then it is refused before joblib ever reads it
+    with pytest.raises(registry.ArtifactError, match=error):
+        scoring.load_iforest(history.filesystem, history.root, "test_zone", "v1", pinned, required)
+
+
+def test_a_model_loads_when_its_pinned_digest_matches(history):
+    # Given a trained forest and the digest printed by `cli models`
+    training.train_iforest(history, ZONE, "v1")
+    metadata, content = registry.load(
+        history.filesystem, history.root, "test_zone", "iforest", "v1"
+    )
+    # When it is loaded with that digest required
+    model = scoring.load_iforest(
+        history.filesystem, history.root, "test_zone", "v1", registry.digest(content), True
+    )
+    # Then it is the recorded one
+    assert metadata.model_sha256 == registry.digest(content) and model.metadata.version == "v1"
 
 
 @pytest.mark.parametrize("arch", sequence.ARCHITECTURES)
@@ -400,3 +446,28 @@ def test_scores_mark_the_alerts_the_weather_explains(history):
     assert [r["wind_gusts_max"] for r in rows] == odd["wind_gusts_max"].to_pylist()
     summary = scoring.vessel_day_scores(scores).to_pylist()
     assert all(r["iforest_weather_explained_hours"] <= r["iforest_alert_hours"] for r in summary)
+
+
+def _flag_first_day(ctx: Any) -> None:
+    """Mark every hour of the first training day as mostly flagged (AIS quality problems)."""
+    day = date(2025, 1, 1)
+    table = read_parquet(ctx.filesystem, vessel_hour_key(ctx.root, day))
+    column = table.schema.get_field_index("quality_flag_rate")
+    flagged = table.set_column(column, "quality_flag_rate", pa.array([1.0] * table.num_rows))
+    write_parquet(ctx.filesystem, vessel_hour_key(ctx.root, day), flagged)
+
+
+def test_models_learn_from_cleaned_hours_and_record_it(history):
+    # Given a training day whose hours are mostly flagged
+    _flag_first_day(history)
+    # When both models are trained (the sequence one as a denoising autoencoder)
+    forest = training.train_iforest(history, ZONE, "clean-f")
+    network = training.train_sequence(history, ZONE, "clean-s", window=6, epochs=1, noise=0.1)
+    # Then the flagged hours were left out, and the cleaning and the noise are recorded
+    assert forest.params["cleaning"] == cleaning.CLEANING_VERSION
+    assert 0 < forest.metrics["cleaning"]["excluded_share"] < 1
+    assert network.params["noise"] == 0.1 and network.params["cleaning"] == "1"
+    assert network.metrics["cleaning"]["rows_kept"] < network.metrics["cleaning"]["rows_read"]
+    # And the stored models reload against their (corrected) reference inputs
+    scoring.load_iforest(history.filesystem, history.root, "test_zone", "clean-f")
+    scoring.load_sequence(history.filesystem, history.root, "test_zone", "clean-s")

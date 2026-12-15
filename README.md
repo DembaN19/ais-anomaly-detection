@@ -128,9 +128,13 @@ Ces versions sont volontairement explicites pour rendre les builds reproductible
 
 ### 1. Configuration
 
-Créer un fichier `.env` à la racine (ignoré par Git, jamais commité) avec les variables
-attendues par `docker-compose.yml` et les `config.py` des services (Kafka, PostgreSQL, Redis,
-stockage, API, Airflow).
+```bash
+cp .env.example .env
+python scripts/generate_env_secrets.py     # remplit chaque secret (aléatoire), .env en mode 600
+```
+
+`.env` est ignoré par Git. Compose refuse de démarrer s'il manque un secret : il n'existe aucun
+mot de passe par défaut. Déploiement en production : [docs/security.md](docs/security.md).
 
 ### 2. Démarrer la plateforme
 
@@ -138,26 +142,28 @@ stockage, API, Airflow).
 docker compose up --build -d
 ```
 
-Services :
+Services (en local, `compose.dev.yml` les publie sur 127.0.0.1 seulement ; en production,
+seul le site web est publié) :
 
-| Service | URL |
-|---|---|
-| API | http://localhost:8000 |
-| API docs | http://localhost:8000/docs |
-| Web | http://localhost:5173 |
-| Kafka | localhost:9092 |
-| PostgreSQL | localhost:5432 |
-| Redis | localhost:6379 |
-| MinIO | http://localhost:9001 |
-| Airflow | utilise  |
-| Prometheus | http://localhost:9090 |
-| Grafana | http://localhost:3000 |
+| Service | URL | Identifiants (`.env`) |
+|---|---|---|
+| Web (site, et API via `/api`) | http://localhost:5173 | `secrets/htpasswd` si `WEB_AUTH_REALM` n'est pas `off` |
+| API directe | http://localhost:8000 (`/docs` hors production) | en-tête `X-Internal-Token: $WEB_API_TOKEN` |
+| PostgreSQL | localhost:5432 | `ais` / `POSTGRES_PASSWORD` ; lecture seule `ais_api` / `API_DB_PASSWORD` |
+| Redis | localhost:6379 | `REDIS_PASSWORD` |
+| MinIO | http://localhost:9001 | `MINIO_ROOT_USER` / `MINIO_ROOT_PASSWORD` |
+| Airflow | http://localhost:8080 | `AIRFLOW_ADMIN_USERNAME` / `AIRFLOW_ADMIN_PASSWORD` |
+| MLflow | http://localhost:5000 | `admin` / `MLFLOW_ADMIN_PASSWORD` |
+| Prometheus | http://localhost:9090 | |
+| Grafana | http://localhost:3000 | `admin` / `GRAFANA_ADMIN_PASSWORD` |
+
+Kafka n'est joignable que depuis le réseau interne (SASL, `ais` / `KAFKA_PASSWORD`).
 
 ### 3. Vérifier
 
 ```bash
 curl http://localhost:8000/health/live
-curl http://localhost:8000/api/v1/kpis
+curl http://localhost:5173/api/v1/kpis       # via le proxy (l'API refuse les appels directs)
 ```
 
 Le service `ingestion` génère des positions de démonstration et publie dans Kafka. Le `hot-state` les écrit dans PostgreSQL et publie les événements via Redis. Le frontend les reçoit via WebSocket.

@@ -20,12 +20,17 @@ Météo : Open-Meteo (CC BY 4.0), servi par une instance auto-hébergée (voir M
    ou `http://localhost:8000/api/v1/ml/status`. Durée : ~2 min de calcul par jour + le
    téléchargement (~630 Mo/jour) ; sur une connexion lente (VPN), c'est le téléchargement qui domine.
 3. **Listes de sanctions** : DAG `ais_referentials` → *Trigger* (puis tous les jours à 07:00).
-4. **Entraînement** : DAG `ais_ml_training` → *Trigger* avec `zone`, `version` (ex. `v1`) et `arch`
+4. **Exploration, puis entraînement** : d'abord
+   `python -m services.dma_pipeline.src.ais_dma.cli explore --zone <zone>` (rapport
+   `ml_artifacts/<zone>/reports/eda/`, voir « Explorer et nettoyer avant d'entraîner ») ; puis
+   DAG `ais_ml_training` → *Trigger* avec `zone`, `version` (ex. `v1`) et `arch`
    (`lstm` ou `attention`). Zone `danish_waters` : il faut l'historique jusqu'au 2026-11-30.
    Pour de premiers modèles rapides : backfill du 2025-01-01 au 2025-03-31 seulement, puis zone
    `danish_waters_q1_2025`. Résultats et comparaison des versions : MLflow `http://localhost:5000`.
 5. **Mise en service des modèles** : dans `.env`, ajouter
    `DMA_MODEL_ZONE=<zone>`, `DMA_IFOREST_VERSION=<version>`, `DMA_SEQUENCE_VERSION=<version>`,
+   et leurs empreintes `DMA_IFOREST_SHA256` / `DMA_SEQUENCE_SHA256` (affichées par la commande
+   `models` ; avec `DMA_REQUIRE_MODEL_DIGEST=true`, un modèle sans empreinte épinglée est refusé),
    puis `docker compose up -d` (recharge Airflow) et noter l'historique :
    `docker compose exec airflow-scheduler bash -c "cd /opt/ais && python -m services.dma_pipeline.src.ais_dma.cli rescore --start 2025-01-01 && python -m services.dma_pipeline.src.ais_dma.cli risk-profile"`.
 6. **Quotidien** : dans Airflow, activer `ais_dma_daily` (créé en pause) une fois le backfill fini.
@@ -200,6 +205,46 @@ python -m services.dma_pipeline.src.ais_dma.cli review --match-id <id> --status 
 
 Statuts : `confirmed`, `rejected`, `needs_information`, `pending`. La vue
 `ml.sanctions_matches_reviewed` donne chaque correspondance avec sa dernière décision.
+
+## Explorer et nettoyer avant d'entraîner
+
+L'ordre est fixe : **exploration → nettoyage → entraînement**. La commande `explore` profile les
+entrées des modèles sur une période (par défaut la période d'entraînement) et range un rapport
+JSON à côté des versions : valeurs manquantes et nulles, quantiles, valeurs physiquement
+impossibles, part des heures signalées par la qualité AIS et ce qui les distingue des heures
+propres, heures à l'arrêt, couverture par navire, variables redondantes (Spearman ≥ 0,9).
+
+```bash
+docker compose exec airflow-scheduler bash -c "cd /opt/ais && python -m services.dma_pipeline.src.ais_dma.cli explore --zone danish_waters"
+```
+
+Ce que dit l'exploration de 2025 (730 000 heures-navire échantillonnées, 365 jours, 41 557 navires) :
+
+| Constat | Chiffre | Conséquence (nettoyage v1, `ml/cleaning.py`) |
+|---|---|---|
+| Heures à l'arrêt (`sog_max` < 0,5 nd) | 66 % ; écart cap/route médian 86° à l'arrêt contre 3° en route | À l'arrêt, le cap GPS est du bruit : changements de cap mis à 0, écart cap/route manquant |
+| Vitesse calculée entre deux positions > 80 nd | 7,1 % des heures (max 2,6·10⁷ nd) | Sauts de récepteurs : la taille est plafonnée à 80 nd (et la distance à 80 nd·1 h), le saut reste visible (`n_jumps`) |
+| Vitesse déclarée > 60 nd | 0,05 % (surtout 102,3 = « non disponible ») | Valeur manquante |
+| Heures dont plus de la moitié des positions sont signalées | 0,4 % | Exclues de l'apprentissage, toujours notées (catégorie « qualité des données AIS ») |
+| Navires vus moins de 24 h | 23 % des navires, 0,3 % des heures | Gardés (fenêtres masquées) |
+| Variables redondantes | `sog_mean`/`sog_max` 0,98, rafales/vent 0,95, vitesse calculée/incohérence 0,94 | Gardées (forêt et autoencodeur y sont peu sensibles), à surveiller |
+
+Les corrections s'appliquent **à l'identique à l'entraînement et à la notation** (sinon le modèle
+verrait en production des valeurs qu'il n'a jamais apprises) ; l'exclusion ne joue qu'à
+l'apprentissage. Le modèle enregistre `params.cleaning` (version des règles) et
+`metrics.cleaning` (lignes lues, gardées). Les versions antérieures (forêt v2, attention v4),
+entraînées sur données brutes, restent notées sans correction.
+
+**Bruit.** Les données réelles sont déjà bruitées ; on ne leur en ajoute pas pour les « salir ».
+On s'en sert de deux façons :
+
+- **Autoencodeur débruiteur** (`--noise`, ex. 0,1) : à l'entraînement, un bruit gaussien est
+  ajouté aux entrées mises à l'échelle, la cible reste la fenêtre propre. Le réseau apprend la
+  structure du comportement plutôt que le bruit.
+- **Test de robustesse** (`evaluate-models`) : chaque candidat note aussi une copie plus bruitée
+  des fenêtres d'évaluation (valeurs AIS ±5 %, 10 % des heures passées supprimées). Si son
+  classement change trop (Spearman < 0,8), il est écarté comme « fragile », comme un modèle
+  instable d'une graine à l'autre.
 
 ## Modèles (Isolation Forest, séquences, MLflow)
 
@@ -398,6 +443,9 @@ prédiction de référence ne se reproduit pas (artefact corrompu, bibliothèque
 | `DMA_RISK_WINDOW_DAYS` | 30 | Fenêtre du profil par navire et des KPI |
 | `DMA_MODEL_ZONE` | `danish_waters` | Zone des modèles qui notent les jours |
 | `DMA_IFOREST_VERSION` / `DMA_SEQUENCE_VERSION` | vide | Versions épinglées (vide : couche `score` désactivée) |
+| `DMA_IFOREST_SHA256` / `DMA_SEQUENCE_SHA256` | vide | Empreintes des versions épinglées, vérifiées avant chargement |
+| `DMA_REQUIRE_MODEL_DIGEST` | `false` | `true` en production : refuse un modèle sans empreinte épinglée |
+| `DMA_ALLOW_HTTP` | `false` | Autorise une source d'archives en HTTP (serveur de test seulement) |
 | `MLFLOW_TRACKING_URI` | `http://mlflow:5000` (compose) | Serveur MLflow ; vide : pas de journalisation |
 | `DMA_REFERENTIAL_SOURCES` | `uk_fcdo,us_ofac_sdn,opensanctions_maritime` | Listes téléchargées |
 | `DMA_WEATHER_REFRESH_DAYS` | 14 | Fenêtre de ré-enrichissement des jours `partial` par le DAG quotidien |

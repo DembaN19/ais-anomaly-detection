@@ -77,7 +77,9 @@ IDENTITY_STATE_SCHEMA = pa.schema(
 
 def _event_id(*parts: object) -> str:
     """Deterministic identifier: the same event detected twice gets the same id."""
-    return hashlib.sha1("|".join(str(p) for p in parts).encode()).hexdigest()[:20]  # noqa: S324
+    # An identifier, not a signature: same ids as before (stored), flagged as non-security use.
+    joined = "|".join(str(p) for p in parts).encode()
+    return hashlib.sha1(joined, usedforsecurity=False).hexdigest()[:20]
 
 
 def _provenance(

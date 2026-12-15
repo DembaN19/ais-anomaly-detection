@@ -267,7 +267,8 @@ def fit(
     targets: list[str] | None = None,
     lr: float = 1e-3,
     early_stopping: tuple[np.ndarray, np.ndarray] | None = None,
-    patience: int = 2,
+    patience: int = 3,
+    noise: float = 0.0,
 ) -> SequenceModel:
     """Train an autoencoder on training windows (masked MSE over present target values).
 
@@ -287,6 +288,9 @@ def fit(
         lr: Adam learning rate.
         early_stopping: Held-out windows and masks (later days than the training ones).
         patience: Passes without improvement before stopping.
+        noise: Standard deviation of the Gaussian noise added to the scaled inputs of each
+            batch (denoising: the clean window stays the target). Real AIS hours are noisy;
+            learning to rebuild them from a noisier copy keeps the model from fitting the noise.
 
     Returns:
         The trained model (``epochs_run``: passes done).
@@ -304,7 +308,7 @@ def fit(
     generator = torch.Generator().manual_seed(seed)
     best, best_state, stale = float("inf"), None, 0
     for _ in range(epochs):
-        _one_pass(module, optimiser, x, target, weights, batch_size, generator)
+        _one_pass(module, optimiser, x, target, weights, batch_size, generator, noise)
         model.epochs_run += 1
         if early_stopping is None:
             continue
@@ -323,7 +327,7 @@ def fit(
 
 def _one_pass(
     module: Any, optimiser: Any, x: Any, target: Any, weights: Any, batch_size: int,
-    generator: Any,
+    generator: Any, noise: float = 0.0,
 ) -> None:  # fmt: skip
     """One shuffled pass over the training windows (gradient norm clipped to 1)."""
     import torch
@@ -332,7 +336,10 @@ def _one_pass(
     order = torch.randperm(len(x), generator=generator)
     for start in range(0, len(x), batch_size):
         batch = order[start : start + batch_size]
-        error = (module(x[batch]) - target[batch]) ** 2 * weights[batch]
+        inputs = x[batch]
+        if noise > 0:
+            inputs = inputs + noise * torch.randn(inputs.shape, generator=generator)
+        error = (module(inputs) - target[batch]) ** 2 * weights[batch]
         loss = error.sum() / weights[batch].sum().clamp(min=1.0)
         optimiser.zero_grad()
         loss.backward()

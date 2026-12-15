@@ -191,7 +191,7 @@ docker compose exec redis redis-cli subscribe ais.positions   # Ctrl+C pour quit
 
 **Rôle** : API FastAPI lue par le frontend. Elle lit `serving.*` dans PostgreSQL et relaie
 Redis en WebSocket.
-Code : `services/api/src/ais_api/`. Documentation interactive : http://localhost:8000/docs.
+Code : `services/api/src/ais_api/`. Documentation interactive : http://localhost:8000/docs (dev seulement : masquée quand `APP_ENV=production`). Contrôles de sécurité : `security.py` (jeton du proxy, origine et plafond du WebSocket, vérifications au démarrage).
 
 | Endpoint | Contenu |
 |---|---|
@@ -212,7 +212,7 @@ curl "http://localhost:8000/api/v1/vessels/active?freshness_minutes=1440"
 
 ### `web`
 
-**Rôle** : frontend React + MapLibre servi par nginx sur http://localhost:5173. Au chargement, il
+**Rôle** : frontend React + MapLibre servi par nginx sur http://localhost:5173 ; ce nginx est aussi le seul point d'entrée de la plateforme (authentification, en-têtes de sécurité, limites de débit, relais `/api` et `/ws` vers l'API : `apps/web/nginx/default.conf.template`). Au chargement, il
 affiche les navires vus dans les **15 dernières minutes**, puis met la carte à jour en direct
 via le WebSocket.
 Code : `apps/web/`.
@@ -256,10 +256,11 @@ l'affichage et le filtrage, sans valeur juridique. Le régénérer :
 ### `minio`
 
 **Rôle** : stockage compatible S3 de la couche Bronze. Le service `minio-init` crée le bucket
-`ais` au démarrage (le bronze writer ne crée pas de bucket). Console : http://localhost:9001,
-identifiants `MINIO_ROOT_USER` / `MINIO_ROOT_PASSWORD` (`minio` / `minio-password-change-me` par
-défaut, à changer hors local) ; le bronze writer les reçoit comme `AWS_ACCESS_KEY_ID` /
-`AWS_SECRET_ACCESS_KEY`.
+`ais` au démarrage (le bronze writer ne crée pas de bucket). Console : http://localhost:9001
+(dev), identifiants `MINIO_ROOT_USER` / `MINIO_ROOT_PASSWORD` du `.env` (aucun défaut). Le root
+ne sert qu'à `minio-init`, qui crée un compte par écrivain : `ais-bronze` (préfixe `bronze/`
+seulement, pour le bronze writer) et `ais-pipeline` (bucket `ais`, pour Airflow). Politiques :
+`infra/minio/*.json`.
 
 ---
 
@@ -268,7 +269,7 @@ défaut, à changer hors local) ; le bronze writer les reçoit comme `AWS_ACCESS
 ### Airflow (`airflow-db`, `airflow-init`, `airflow-api`, `airflow-scheduler`, `airflow-dag-processor`)
 
 **Rôle** : planifie les traitements batch. Interface : http://localhost:8080, identifiants
-`AIRFLOW_ADMIN_USERNAME` / `AIRFLOW_ADMIN_PASSWORD` du `.env` (admin/admin par défaut).
+`AIRFLOW_ADMIN_USERNAME` / `AIRFLOW_ADMIN_PASSWORD` du `.env` (obligatoire, aucun défaut).
 
 | Service | Rôle |
 |---|---|
@@ -341,7 +342,8 @@ Requêtes utiles : `rate(ais_events_received_total[5m])`, `ais_events_failed_tot
 
 ### `grafana`
 
-**Rôle** : tableaux de bord sur http://localhost:3000 (admin/admin à la première connexion).
+**Rôle** : tableaux de bord sur http://localhost:3000 (`admin` / `GRAFANA_ADMIN_PASSWORD` du
+`.env` ; inscription et accès anonyme désactivés).
 **Aucune datasource ni aucun dashboard n'est provisionné pour l'instant** : il faut ajouter
 Prometheus à la main (URL `http://prometheus:9090`).
 

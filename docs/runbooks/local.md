@@ -19,7 +19,7 @@ docker compose logs -f api
 ```bash
 curl http://localhost:8000/health/live
 curl http://localhost:8000/health/ready
-curl http://localhost:8000/api/v1/kpis
+curl http://localhost:5173/api/v1/kpis    # via le proxy : l'API refuse les appels sans son jeton
 ```
 
 ## Reset
