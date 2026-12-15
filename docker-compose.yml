@@ -190,7 +190,8 @@ services:
       retries: 15
 
   # Creates the bucket and one account per writer (least privilege): ais-bronze may only write
-  # the Bronze prefix, ais-pipeline the bucket. The root account is used here and nowhere else.
+  # the Bronze prefix, ais-pipeline the bucket, ais-reader only read it (make duckdb-ui). The
+  # root account is used here and nowhere else.
   minio-init:
     image: elestio/minio@sha256:25348a257f1ece1b192f25f6cd9854618fa86422ac87b494b5d4e629c556d4bd
     networks: [backend]
@@ -201,6 +202,7 @@ services:
       MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD}
       PIPELINE_PASSWORD: ${MINIO_PIPELINE_PASSWORD:?set MINIO_PIPELINE_PASSWORD}
       BRONZE_PASSWORD: ${MINIO_BRONZE_PASSWORD:?set MINIO_BRONZE_PASSWORD}
+      READER_PASSWORD: ${MINIO_READER_PASSWORD:?set MINIO_READER_PASSWORD}
     volumes: ["./infra/minio:/policies:ro"]
     entrypoint: ["/bin/sh", "-c"]
     command: >-
@@ -208,10 +210,13 @@ services:
        mc mb --ignore-existing local/ais &&
        mc admin policy create local ais-pipeline /policies/pipeline.json &&
        mc admin policy create local ais-bronze /policies/bronze.json &&
+       mc admin policy create local ais-reader /policies/reader.json &&
        mc admin user add local ais-pipeline $${PIPELINE_PASSWORD} &&
        mc admin user add local ais-bronze $${BRONZE_PASSWORD} &&
+       mc admin user add local ais-reader $${READER_PASSWORD} &&
        (mc admin policy attach local ais-pipeline --user ais-pipeline || true) &&
-       (mc admin policy attach local ais-bronze --user ais-bronze || true)"
+       (mc admin policy attach local ais-bronze --user ais-bronze || true) &&
+       (mc admin policy attach local ais-reader --user ais-reader || true)"
 
   api:
     restart: unless-stopped

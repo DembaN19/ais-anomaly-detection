@@ -14,7 +14,7 @@ est en place, comment le déployer et comment le vérifier.
 | Détournement du WebSocket depuis un autre site (CSWSH) | Vérification de l'`Origin` ; plafond de connexions ; messages entrants de plus de 1 Ko refusés |
 | Abus et déni de service | `limit_req` 20 req/s par IP (rafale 40, réponse 429), `limit_conn` 40, corps limité à 16 Ko, `statement_timeout` 30 s pour l'API |
 | Écriture en base via une faille de l'API | Rôle `ais_api` en lecture seule (`default_transaction_read_only`, `SELECT` seul sur `serving`, `analytics`, `ml`) |
-| Vol d'identifiants d'un service qui donne tout | Un compte MinIO par écrivain (`ais-bronze` limité au préfixe `bronze/`, `ais-pipeline` limité au bucket `ais`) ; le root MinIO ne sert qu'à `minio-init` |
+| Vol d'identifiants d'un service qui donne tout | Un compte MinIO par écrivain (`ais-bronze` limité au préfixe `bronze/`, `ais-pipeline` limité au bucket `ais`), plus `ais-reader` en lecture seule pour `make duckdb-ui` ; le root MinIO ne sert qu'à `minio-init` |
 | Modèle remplacé dans le stockage (pickle joblib, exécution de code) | SHA-256 enregistré à l'entraînement, épinglé dans `.env`, vérifié **avant** désérialisation ; `torch.load(weights_only=True)` |
 | Données d'entraînement altérées en transit | Archives DMA en HTTPS (le HTTP est refusé) ; CRC et somme SHA-256 de chaque archive |
 | Bombe de décompression | Tailles déclarées du ZIP vérifiées avant décompression (40 Go max, ratio 100 max) |

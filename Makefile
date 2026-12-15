@@ -1,4 +1,4 @@
-.PHONY: up down logs test lint dbt frontend requirements
+.PHONY: up down logs test lint dbt frontend requirements duckdb-ui
 
 up:
 	docker compose up --build -d
@@ -20,6 +20,10 @@ dbt:
 
 frontend:
 	cd apps/web && npm install && npm run dev
+
+# SQL UI on the MinIO bucket (FROM bronze(), FROM cold()), read only: needs `brew install duckdb`.
+duckdb-ui:
+	./scripts/duckdb/ui.sh
 
 # Regenerate the runtime deps installed by the service images (run after editing pyproject.toml).
 requirements:
