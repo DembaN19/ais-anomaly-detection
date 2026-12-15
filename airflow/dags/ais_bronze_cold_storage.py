@@ -7,7 +7,7 @@ with DAG(
     dag_id="ais_bronze_cold_storage",
     start_date=datetime(2026, 1, 1),
     # Once a day, off-peak: Bronze hours older than 24 h are merged into one Parquet file
-    # per hour (zstd level 19) under s3://ais/cold, then deleted from s3://ais/bronze.
+    # per day (zstd level 19) under s3://ais/cold, then deleted from s3://ais/bronze.
     schedule="0 3 * * *",
     catchup=False,
     max_active_runs=1,

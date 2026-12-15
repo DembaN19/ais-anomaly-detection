@@ -2,8 +2,13 @@
 
 The bronze writer appends many small zstd Parquet files per observation hour. Once an
 hour is older than the hot window (24 h), nothing reads it at low latency any more: its
-files are merged into one Parquet file, sorted and written with a high compression level,
-under a sibling "cold" root with the same Hive layout, then the hot files are deleted.
+files are merged into the Parquet file of its day ("year=/month=/day=", one hour of the live
+feed is too small to compress well), sorted and written with a high compression level, under
+a sibling "cold" root, then the hot files are deleted. The hours of a day leave hot storage
+over two runs: the second run merges them into the file written by the first.
+
+Hourly cold files left by earlier versions ("…/day=DD/hour=HH/part-cold.parquet") are merged
+into their day file the same way, then deleted.
 
 Run once a day by the Airflow DAG `ais_bronze_cold_storage`:
     python -m storage.cold_tier --backend minio --uri s3://ais/bronze
@@ -45,12 +50,17 @@ class Partition:
         """Instant after which no event belongs to this partition."""
         return self.start + timedelta(hours=1)
 
+    @property
+    def day_key(self) -> str:
+        """Key of the day holding this hour, e.g. "year=2026/month=12/day=14"."""
+        return self.key.rsplit("/hour=", 1)[0]
+
 
 @dataclass
 class ArchiveReport:
     """Summary of one archiving run."""
 
-    partitions: list[str] = field(default_factory=list)
+    partitions: list[str] = field(default_factory=list)  # day keys written
     rows: int = 0
     hot_bytes: int = 0
     cold_bytes: int = 0
@@ -170,24 +180,24 @@ def _write_cold(
     return filesystem.get_file_info(path).size
 
 
-def archive_partition(
+def archive_day(
     filesystem: fs.FileSystem,
     cold_root: str,
-    partition: Partition,
+    day_key: str,
     files: list[fs.FileInfo],
     codec: str = DEFAULT_CODEC,
     level: int | None = None,
 ) -> tuple[int, int]:
-    """Merge the hot files of one partition into its cold file, then delete them.
+    """Merge source files into the cold file of their day, then delete them.
 
-    A cold file already present (late events archived by a previous run) is merged in,
-    so running twice never loses nor duplicates rows.
+    A cold file already present (earlier hours of the day, late events) is merged in, so
+    running twice never loses nor duplicates rows.
 
     Args:
         filesystem: Filesystem holding both roots.
         cold_root: Root of the cold partitions.
-        partition: The partition to archive.
-        files: Its hot Parquet files.
+        day_key: The day, e.g. "year=2026/month=12/day=14".
+        files: Its due hot Parquet files and its legacy hourly cold files.
         codec: Parquet compression codec (zstd, gzip, brotli).
         level: Compression level; None picks the strongest level of the codec.
 
@@ -197,7 +207,7 @@ def archive_partition(
     Raises:
         RuntimeError: If the cold file does not hold every event read from hot storage.
     """
-    cold_path = f"{cold_root}/{partition.key}/{COLD_FILE}"
+    cold_path = f"{cold_root}/{day_key}/{COLD_FILE}"
     tables = [_read_table(filesystem, info.path) for info in files]
     if filesystem.get_file_info(cold_path).type == fs.FileType.File:
         tables.append(_read_table(filesystem, cold_path))
@@ -222,7 +232,7 @@ def archive(
     codec: str = DEFAULT_CODEC,
     level: int | None = None,
 ) -> ArchiveReport:
-    """Archive every hot partition older than the hot window.
+    """Archive every hot hour older than the hot window into the cold file of its day.
 
     Args:
         filesystem: Filesystem holding both roots.
@@ -238,10 +248,16 @@ def archive(
     """
     report = ArchiveReport()
     grouped = list_hot_files(filesystem, hot_root)
+    by_day: dict[str, list[fs.FileInfo]] = defaultdict(list)
     for partition in due_partitions(grouped, now, hot_window):
-        files = grouped[partition]
-        rows, size = archive_partition(filesystem, cold_root, partition, files, codec, level)
-        report.partitions.append(partition.key)
+        by_day[partition.day_key].extend(grouped[partition])
+    # Day files sit above the hour level, so only legacy hourly cold files match here.
+    for partition, files in list_hot_files(filesystem, cold_root).items():
+        by_day[partition.day_key].extend(files)
+    for day_key in sorted(by_day):
+        files = by_day[day_key]
+        rows, size = archive_day(filesystem, cold_root, day_key, files, codec, level)
+        report.partitions.append(day_key)
         report.rows += rows
         report.hot_bytes += sum(info.size for info in files)
         report.cold_bytes += size
