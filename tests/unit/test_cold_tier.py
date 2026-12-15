@@ -86,26 +86,62 @@ def test_only_hours_entirely_older_than_24h_are_due(roots: tuple[Path, Path]) ->
     assert [p.start for p in due] == [old]
 
 
-def test_archive_merges_hot_files_into_one_compressed_cold_file(roots: tuple[Path, Path]) -> None:
-    # Given an old hour written by two batches
+def test_archive_merges_the_hours_of_a_day_into_one_compressed_cold_file(
+    roots: tuple[Path, Path],
+) -> None:
+    # Given two old hours of the same day, one written by two batches
     hot, cold = roots
     hour = datetime(2026, 11, 10, 8, tzinfo=UTC)
     _write(
         hot,
         [_position(hour + timedelta(minutes=1), mmsi=227000002), _position(hour, mmsi=227000001)],
     )
-    _write(hot, [_position(hour + timedelta(minutes=30), mmsi=227000003)])
+    _write(hot, [_position(hour + timedelta(hours=5), mmsi=227000003)])
 
     # When archiving
     report = _archive(roots)
 
-    # Then one cold file holds every row, sorted by vessel, and the hot files are gone
-    cold_file = cold / "year=2026/month=11/day=10/hour=08" / COLD_FILE
+    # Then one cold file for the day holds every row, sorted by vessel, and the hot files are gone
+    cold_file = cold / "year=2026/month=11/day=10" / COLD_FILE
     table = pq.read_table(cold_file)
     assert table.column("mmsi").to_pylist() == [227000001, 227000002, 227000003]
     assert pq.read_metadata(cold_file).row_group(0).column(0).compression == "ZSTD"
     assert report.rows == 3
+    assert report.partitions == ["year=2026/month=11/day=10"]
+    assert list(cold.rglob("*.parquet")) == [cold_file]
     assert not list(hot.rglob("*.parquet"))
+
+
+def test_archive_adds_the_later_hours_of_a_day_to_its_cold_file(roots: tuple[Path, Path]) -> None:
+    # Given a day whose first hour was archived by a previous run
+    hot, cold = roots
+    _write(hot, [_position(NOW - timedelta(hours=27), mmsi=227000001)])
+    _archive(roots)
+    _write(hot, [_position(NOW - timedelta(hours=26), mmsi=227000002)])
+
+    # When the next run archives the later hour of the same day
+    _archive(roots)
+
+    # Then the day file holds both hours
+    table = pq.read_table(cold / "year=2026/month=11/day=11" / COLD_FILE)
+    assert sorted(table.column("mmsi").to_pylist()) == [227000001, 227000002]
+
+
+def test_archive_merges_legacy_hourly_cold_files_into_their_day(roots: tuple[Path, Path]) -> None:
+    # Given an hourly cold file left by the previous layout
+    hot, cold = roots
+    _write(cold, [_position(datetime(2026, 11, 9, 20, 5, tzinfo=UTC))])
+    (legacy,) = cold.rglob("*.parquet")
+    legacy.rename(legacy.with_name(COLD_FILE))
+
+    # When archiving
+    report = _archive(roots)
+
+    # Then its rows move to the day file and the hourly file is gone
+    day_file = cold / "year=2026/month=11/day=09" / COLD_FILE
+    assert pq.read_table(day_file).num_rows == 1
+    assert list(cold.rglob("*.parquet")) == [day_file]
+    assert report.partitions == ["year=2026/month=11/day=09"]
 
 
 def test_archive_is_idempotent_and_merges_late_events(roots: tuple[Path, Path]) -> None:
@@ -124,7 +160,7 @@ def test_archive_is_idempotent_and_merges_late_events(roots: tuple[Path, Path]) 
     second = _archive(roots)
 
     # Then the cold file keeps each event once and the last run has nothing to do
-    table = pq.read_table(cold / "year=2026/month=11/day=10/hour=08" / COLD_FILE)
+    table = pq.read_table(cold / "year=2026/month=11/day=10" / COLD_FILE)
     assert sorted(table.column("mmsi").to_pylist()) == [227000000, 227000005]
     assert second.partitions == []
 
@@ -152,7 +188,7 @@ def test_archive_uses_the_requested_codec(
 
     _archive(roots, codec=codec)
 
-    cold_file = cold / "year=2026/month=11/day=10/hour=08" / COLD_FILE
+    cold_file = cold / "year=2026/month=11/day=10" / COLD_FILE
     assert pq.read_metadata(cold_file).row_group(0).column(0).compression == expected
 
 

@@ -63,7 +63,7 @@ Choix structurants proposés :
    DuckDB ou Polars dans un worker Airflow d'abord ; Spark seulement si le débit mesuré l'exige
    (il n'est pas déployé aujourd'hui).
 2. **Idempotence par partition** : chaque couche écrit `date=YYYY-MM-DD` en remplaçant la partition ;
-   rejouer un jour ne crée jamais de doublon (même principe que `cold_tier.archive_partition`).
+   rejouer un jour ne crée jamais de doublon (même principe que `cold_tier.archive_day`).
 3. **Manifeste d'ingestion** (table Postgres `ml.ingestion_manifest` ou fichier Parquet) :
    `jour, url, checksum, taille, statut par couche (bronze/silver/météo/gold), tentative, erreur, version du code`.
    Il pilote la reprise et le passage de relais.

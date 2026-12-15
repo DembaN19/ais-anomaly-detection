@@ -144,8 +144,10 @@ docker compose exec minio sh -c 'mc alias set local http://localhost:9000 "$MINI
 
 **Stockage chaud / froid** : `ais/bronze/` ne garde que les **24 dernières heures** (chaud :
 petits fichiers `zstd` rapides à écrire). Une fois par jour, le DAG `ais_bronze_cold_storage`
-(`storage/cold_tier.py`) prend chaque heure entièrement passée depuis plus de 24 h, fusionne ses
-fichiers en **un seul** `ais/cold/year=…/hour=HH/part-cold.parquet`, dédupliqué par `event_id`,
+(`storage/cold_tier.py`) prend chaque heure entièrement passée depuis plus de 24 h et fusionne ses
+fichiers dans **un seul fichier par jour** `ais/cold/year=…/month=…/day=DD/part-cold.parquet`
+(une heure du flux est trop petite pour bien se compresser ; les heures d'un jour y arrivent en
+deux passages, le second fusionne dans le fichier du premier), dédupliqué par `event_id`,
 trié par `mmsi` puis `observed_at`, compressé en **zstd niveau 19** (taux proche de brotli 11 et
 meilleur que gzip, lecture bien plus rapide), vérifie le nombre de lignes, puis supprime les
 fichiers chauds. Relancer est sans risque : un fichier froid existant est fusionné (arrivées
@@ -289,7 +291,7 @@ pause, l'activer une fois dans l'interface.
 | `ais_full_refresh` | manuel | `dbt build --full-refresh` | reconstruction complète (panne > 48 h, seuils, seeds ports) |
 | `ais_quality` | 5 min | `scripts/check_freshness.py` : dernière position < 120 s | tâche verte ou rouge |
 | `ais_ml_features` | 1 h | `scripts/build_features.py` | `features.vessel_recent_features` |
-| `ais_bronze_cold_storage` | 1/jour (03:00) | `python -m storage.cold_tier` : heures Bronze > 24 h compactées en zstd 19 | `s3://ais/cold/…/part-cold.parquet` |
+| `ais_bronze_cold_storage` | 1/jour (03:00) | `python -m storage.cold_tier` : heures Bronze > 24 h compactées en zstd 19, un fichier par jour | `s3://ais/cold/…/day=DD/part-cold.parquet` |
 
 > Avec aisstream, `ais_quality` échoue souvent : la source envoie peu de positions sur la zone.
 > C'est un faux positif.
