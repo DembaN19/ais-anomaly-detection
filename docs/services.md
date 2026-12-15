@@ -142,6 +142,19 @@ service ; `STORAGE_BACKEND=local` reste possible hors Docker (dossier `STORAGE_U
 docker compose exec minio sh -c 'mc alias set local http://localhost:9000 "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD" >/dev/null && mc ls --recursive local/ais/bronze | head'
 ```
 
+La console MinIO ne prévisualise pas le Parquet. Pour lire les fichiers en SQL :
+`make duckdb-ui` (DuckDB installé : `brew install duckdb`) ouvre l'interface DuckDB sur
+http://localhost:4213 avec le compte **`ais-reader`, en lecture seule** sur le bucket `ais`
+(écrire ou supprimer est refusé, HTTP 403). Le mot de passe (`MINIO_READER_PASSWORD`) est lu dans
+`.env` et passé par l'environnement, jamais en ligne de commande ; le port de l'API MinIO suit
+`MINIO_API_PORT`. Deux macros sont prêtes :
+
+```sql
+SELECT day, count(*) FROM cold() GROUP BY day ORDER BY day;   -- archive froide, un fichier par jour
+SELECT * FROM bronze() LIMIT 20;                              -- 24 dernières heures
+SELECT * FROM read_parquet('s3://ais/gold_ml/**/*.parquet') LIMIT 20;  -- tout le bucket est lisible
+```
+
 **Stockage chaud / froid** : `ais/bronze/` ne garde que les **24 dernières heures** (chaud :
 petits fichiers `zstd` rapides à écrire). Une fois par jour, le DAG `ais_bronze_cold_storage`
 (`storage/cold_tier.py`) prend chaque heure entièrement passée depuis plus de 24 h et fusionne ses
