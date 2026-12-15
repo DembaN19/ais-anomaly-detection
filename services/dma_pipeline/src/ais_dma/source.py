@@ -134,11 +134,27 @@ def download_archive(client: httpx.Client, url: str, local_path: Path) -> Archiv
     )
 
 
+# A day of DMA is ~3 GB of CSV compressed ~8x: far above, the archive is a decompression bomb.
+MAX_UNZIPPED_BYTES = 40 * 1024**3
+MAX_COMPRESSION_RATIO = 100
+
+
 def _check_zip(url: str, path: Path) -> None:
-    """Raise SourceError unless ``path`` is a ZIP whose members all pass their CRC."""
+    """Raise SourceError unless ``path`` is a sane ZIP whose members all pass their CRC.
+
+    The declared sizes are checked before any member is decompressed, so a decompression bomb
+    is refused without being expanded.
+    """
     if not zipfile.is_zipfile(path):
         raise SourceError(f"{url}: not a ZIP archive")
     with zipfile.ZipFile(path) as archive:
+        members = archive.infolist()
+        unzipped = sum(m.file_size for m in members)
+        packed = max(1, sum(m.compress_size for m in members))
+        if unzipped > MAX_UNZIPPED_BYTES or unzipped / packed > MAX_COMPRESSION_RATIO:
+            raise SourceError(
+                f"{url}: {unzipped} bytes once unzipped, refused (decompression bomb)"
+            )
         bad = archive.testzip()
     if bad:
         raise SourceError(f"{url}: corrupt member {bad}")

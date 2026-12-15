@@ -1,9 +1,9 @@
+import { API_URL } from '../endpoints';
 import type {
   ActiveVessels, AnomalyEvent, DashboardSummary, Destination, EtaRow, FeedQuality, PortTraffic,
   RiskScore, VesselProfile, ZoneTraffic, ZoneVessels,
 } from './types';
 
-const API_URL = import.meta.env.VITE_API_URL ?? 'http://localhost:8000';
 
 /** Raised when the API answers 503: dbt has not built the analytics tables yet. */
 export class AnalyticsUnavailable extends Error {}

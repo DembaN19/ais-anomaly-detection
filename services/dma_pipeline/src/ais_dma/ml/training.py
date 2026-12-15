@@ -20,6 +20,7 @@ import pyarrow.compute as pc
 from services.dma_pipeline.src.ais_dma.io import exists, read_parquet
 from services.dma_pipeline.src.ais_dma.layout import vessel_hour_key
 from services.dma_pipeline.src.ais_dma.ml import (
+    cleaning,
     evaluation,
     features,
     iforest,
@@ -177,15 +178,21 @@ def train_iforest(
     names = feature_names(with_weather)
     x: dict[str, np.ndarray] = {}
     training: dict[str, Any] = {}
+    cleaned: dict[str, Any] = {}
     for name in ("train", "validation", "test"):
         x[name], keys = load_matrix(ctx, zone, getattr(zone, name), seed, names)
         if len(x[name]) == 0 and name != "test":
             raise ValueError(f"{zone.zone_id}: no vessel-hour rows in the {name} period")
         if name == "train":
+            keep = cleaning.keep_for_training(x[name], names)
+            cleaned = cleaning.summary(len(keep), int(keep.sum()))
+            x[name], keys = x[name][keep], keys.filter(pa.array(keep))
             training = _training_info(zone, keys)
+        x[name] = cleaning.correct(x[name], names)
     trained = iforest.train(x["train"], x["validation"], x["test"], zone.alert_quantile, grid)
     sample = x["validation"][: min(2000, len(x["validation"]))]
     trained.metrics["shap_global"] = iforest.global_importance(trained.pipeline, sample, names)
+    trained.metrics["cleaning"] = cleaned
     reference = x["validation"][:REFERENCE_ROWS]
     metadata = registry.ArtifactMetadata(
         model=iforest.MODEL_NAME,
@@ -197,6 +204,7 @@ def train_iforest(
         threshold=trained.threshold,
         params={
             **trained.params,
+            "cleaning": cleaning.CLEANING_VERSION,
             "seed": seed,
             "with_weather": with_weather,
             **_weather_params(ctx, zone, seed),
@@ -272,8 +280,8 @@ def load_windows_with_days(
 
 def train_sequence(
     ctx: Context, zone: ZoneConfig, version: str, arch: str = "lstm", window: int = 24,
-    epochs: int = 10, seed: int = 0, with_weather: bool = False, hidden: int = 32,
-    lr: float = 1e-3,
+    epochs: int = 30, seed: int = 0, with_weather: bool = False, hidden: int = 32,
+    lr: float = 1e-3, noise: float = 0.0,
 ) -> registry.ArtifactMetadata:  # fmt: skip
     """Train the autoencoder of the AIS behaviour of a zone and store it as ``version``.
 
@@ -294,6 +302,8 @@ def train_sequence(
         with_weather: Also give it the weather features as input context (comparison only).
         hidden: Hidden size.
         lr: Adam learning rate.
+        noise: Standard deviation of the Gaussian noise added to the scaled inputs while
+            training (denoising autoencoder; 0: none). The target stays the clean window.
 
     Returns:
         The stored metadata.
@@ -302,15 +312,20 @@ def train_sequence(
     train_values, train_masks, train_days = load_windows_with_days(
         ctx, zone, zone.train, names, window, seed
     )
+    keep = cleaning.keep_for_training(train_values[:, -1, :], names)
+    cleaned = cleaning.summary(len(keep), int(keep.sum()))
+    train_values = cleaning.correct(train_values[keep], names)
+    train_masks, train_days = train_masks[keep], train_days[keep]
     data = {"train": (train_values, train_masks)}
     for name in ("validation", "test"):
-        data[name] = load_windows(ctx, zone, getattr(zone, name), names, window, seed)
+        values, masks = load_windows(ctx, zone, getattr(zone, name), names, window, seed)
+        data[name] = (cleaning.correct(values, names), masks)
     if len(train_values) == 0 or len(data["validation"][0]) == 0:
         raise ValueError(f"{zone.zone_id}: no windows in the train or validation period")
     fit, stop = evaluation.early_stopping_split(train_days)
     model = sequence.fit(
         train_values[fit], train_masks[fit], names, arch, hidden=hidden, epochs=epochs,
-        seed=seed, targets=features.AIS_FEATURES, lr=lr,
+        seed=seed, targets=features.AIS_FEATURES, lr=lr, noise=noise,
         early_stopping=(train_values[stop], train_masks[stop]),
     )  # fmt: skip
     val = model.score(*data["validation"])
@@ -321,6 +336,7 @@ def train_sequence(
         "test_error_mean": float(np.mean(test)) if len(test) else None,
         "test_alert_rate": float(np.mean(test >= threshold)) if len(test) else None,
         "windows": {name: int(len(v[0])) for name, v in data.items()},
+        "cleaning": cleaned,
         "note": "no labels: reconstruction errors and alert rates only, no accuracy",
     }
     ref_values, ref_masks = (
@@ -343,6 +359,8 @@ def train_sequence(
             "lr": lr,
             "epochs": epochs,
             "epochs_run": model.epochs_run,
+            "noise": noise,
+            "cleaning": cleaning.CLEANING_VERSION,
             "seed": seed,
             "with_weather": with_weather,
             **_weather_params(ctx, zone, seed),
@@ -366,7 +384,7 @@ def train_sequence(
 def evaluate_models(
     ctx: Context, zone: ZoneConfig, n_folds: int = 4, window: int = 24,
     windows_per_day: int = 200, seed: int = 0,
-    search: tuple[evaluation.Candidate, ...] = evaluation.SEARCH_SPACE,
+    search: tuple[evaluation.Candidate, ...] = evaluation.SEARCH_SPACE, clean: bool = True,
 ) -> dict[str, Any]:  # fmt: skip
     """Tune and compare the model families by temporal cross-validation (``evaluation``).
 
@@ -383,6 +401,7 @@ def evaluate_models(
         windows_per_day: Windows drawn per day.
         seed: Sampling, injection and model seed.
         search: Configurations to try.
+        clean: Apply the cleaning (False: the raw-input baseline, for comparison).
 
     Returns:
         The report, with each family's best configuration and the choice.
@@ -392,9 +411,11 @@ def evaluate_models(
     values, masks, days = load_windows_with_days(
         ctx, sampled, evaluation.evaluation_days(zone), names, window, seed, np.float32
     )
-    report = evaluation.evaluate(values, masks, days, names, zone, search, n_folds, seed)
+    report = evaluation.evaluate(values, masks, days, names, zone, search, n_folds, seed,
+                                 clean=clean)  # fmt: skip
     report.update(zone_id=zone.zone_id, window=window, windows_per_day=windows_per_day,
-                  seed=seed, created_at=datetime.now(UTC).isoformat())  # fmt: skip
+                  seed=seed, created_at=datetime.now(UTC).isoformat(),
+                  cleaning=cleaning.CLEANING_VERSION if clean else None)  # fmt: skip
     registry.save_report(ctx.filesystem, ctx.root, zone.zone_id, "model-selection", report)
     tracking.log_report(zone.zone_id, "model-selection", report)
     return report

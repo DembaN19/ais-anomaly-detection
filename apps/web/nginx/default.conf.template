@@ -1,0 +1,74 @@
+# The single entry point of the platform. Rendered at start by the nginx image (envsubst):
+#   WEB_AUTH_REALM      "off" in local development, a realm name in production (htpasswd).
+#   API_INTERNAL_TOKEN  shared secret added to every API call; the API refuses calls without it.
+# TLS is terminated in front of this container (load balancer or host reverse proxy).
+
+limit_req_zone $binary_remote_addr zone=api:10m rate=20r/s;
+limit_conn_zone $binary_remote_addr zone=perip:10m;
+
+map $http_upgrade $connection_upgrade {
+    default upgrade;
+    ''      close;
+}
+
+server {
+    listen 8080;
+    server_name _;
+    server_tokens off;
+    root /usr/share/nginx/html;
+
+    client_max_body_size 16k;
+    client_body_timeout 10s;
+    client_header_timeout 10s;
+    limit_conn perip 40;
+    limit_req_status 429;
+    limit_conn_status 429;
+
+    auth_basic "${WEB_AUTH_REALM}";
+    auth_basic_user_file /etc/nginx/auth/htpasswd;
+
+    add_header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://demotiles.maplibre.org; connect-src 'self' ws: wss: https://demotiles.maplibre.org; worker-src 'self' blob:; font-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'" always;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header X-Frame-Options "DENY" always;
+    add_header Referrer-Policy "no-referrer" always;
+    add_header Permissions-Policy "geolocation=(), camera=(), microphone=(), payment=()" always;
+    add_header Cross-Origin-Opener-Policy "same-origin" always;
+    # Browsers ignore it over plain HTTP; effective once TLS is in front.
+    add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+
+    location /api/ {
+        limit_req zone=api burst=40 nodelay;
+        limit_except GET { deny all; }
+        proxy_pass http://api:8000;
+        proxy_set_header Host $host;
+        proxy_set_header X-Internal-Token "${API_INTERNAL_TOKEN}";
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 60s;
+    }
+
+    location = /ws/ais {
+        limit_req zone=api burst=10 nodelay;
+        proxy_pass http://api:8000;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_set_header Host $host;
+        proxy_set_header Origin $http_origin;
+        proxy_set_header X-Internal-Token "${API_INTERNAL_TOKEN}";
+        proxy_read_timeout 1h;
+    }
+
+    # Probes, docs and metrics of the API are not published.
+    location ~ ^/(health|docs|redoc|openapi\.json|metrics) { return 404; }
+
+    location / {
+        try_files $uri $uri/ /index.html;
+    }
+
+    location /assets/ {
+        expires 30d;
+        add_header Cache-Control "public, immutable" always;
+        add_header X-Content-Type-Options "nosniff" always;
+    }
+}

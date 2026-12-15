@@ -7,12 +7,27 @@ x-open-meteo: &open-meteo
   image: ghcr.io/open-meteo/open-meteo@sha256:bf94e8b39761b59a91bd04bb926b3834cad00eaf71f1aa64b2fd17fbe987846a
   volumes: ["open_meteo_data:/app/data"]
 
+# Secrets come only from .env (never committed, see .env.example and
+# scripts/generate_env_secrets.py): `:?` refuses to start when one is missing, so no default
+# password can reach production. This file publishes no port of a data store: the
+# docker-compose.override.yml loaded in local development binds them to 127.0.0.1 only.
+x-kafka-client: &kafka-client
+  KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+  KAFKA_SECURITY_PROTOCOL: SASL_PLAINTEXT
+  KAFKA_SASL_USERNAME: ais
+  KAFKA_SASL_PASSWORD: ${KAFKA_PASSWORD:?set KAFKA_PASSWORD in .env}
+
 x-airflow-common: &airflow-common
   image: ais-airflow:local
   build: {context: ., dockerfile: docker/airflow/Dockerfile}
   env_file: [.env]
   environment:
-    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@airflow-db:5432/airflow
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:${AIRFLOW_DB_PASSWORD:?set AIRFLOW_DB_PASSWORD}@airflow-db:5432/airflow
+    # Encrypts the connections and variables stored in the Airflow database.
+    AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW_FERNET_KEY:?set AIRFLOW_FERNET_KEY}
+    AIRFLOW__WEBSERVER__EXPOSE_CONFIG: "false"
+    # Pipeline jobs write the ml schema and the lake as the owner role, never as superuser.
+    DATABASE_URL: postgresql+asyncpg://ais:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@postgres:5432/ais
     AIRFLOW__CORE__EXECUTOR: LocalExecutor
     AIRFLOW__CORE__LOAD_EXAMPLES: "false"
     TZ: *timezone
@@ -21,41 +36,56 @@ x-airflow-common: &airflow-common
     AIRFLOW__CORE__DEFAULT_TIMEZONE: *timezone
     # Airflow 3: tasks report to the API server, authenticated with a JWT shared by all components.
     AIRFLOW__CORE__EXECUTION_API_SERVER_URL: http://airflow-api:8080/execution/
-    AIRFLOW__API_AUTH__JWT_SECRET: ${AIRFLOW_JWT_SECRET:-ais-local-jwt-secret}
+    AIRFLOW__API_AUTH__JWT_SECRET: ${AIRFLOW_JWT_SECRET:?set AIRFLOW_JWT_SECRET}
     # Signs the log requests between the API server and the scheduler (task logs in the UI).
-    AIRFLOW__API__SECRET_KEY: ${AIRFLOW_SECRET_KEY:-ais-local-secret-key}
+    AIRFLOW__API__SECRET_KEY: ${AIRFLOW_SECRET_KEY:?set AIRFLOW_SECRET_KEY}
     # Simple auth manager (Airflow 3 default): fixed admin user, password set by api-server.sh.
     AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_USERS: ${AIRFLOW_ADMIN_USERNAME:-admin}:admin
+    AIRFLOW_ADMIN_PASSWORD: ${AIRFLOW_ADMIN_PASSWORD:?set AIRFLOW_ADMIN_PASSWORD}
     AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_PASSWORDS_FILE: /opt/airflow/simple_auth_manager_passwords.json
     # Bronze in MinIO, for the ais_bronze_cold_storage DAG (same target as bronze-writer).
     BRONZE_STORAGE_BACKEND: minio
     BRONZE_STORAGE_URI: s3://ais/bronze
     S3_ENDPOINT_URL: http://minio:9000
-    AWS_ACCESS_KEY_ID: ${MINIO_ROOT_USER:-minio}
-    AWS_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:-minio-password-change-me}
+    # Dedicated MinIO account (read/write on the ais bucket only), not the root one.
+    AWS_ACCESS_KEY_ID: ais-pipeline
+    AWS_SECRET_ACCESS_KEY: ${MINIO_PIPELINE_PASSWORD:?set MINIO_PIPELINE_PASSWORD}
     AWS_REGION: us-east-1
     # Gold ML trainings are logged and registered there (artifacts uploaded through the server).
     MLFLOW_TRACKING_URI: http://mlflow:5000
+    MLFLOW_TRACKING_USERNAME: admin
+    MLFLOW_TRACKING_PASSWORD: ${MLFLOW_ADMIN_PASSWORD:?set MLFLOW_ADMIN_PASSWORD}
     # DMA weather asked to the self-hosted Open-Meteo (no quota); empty = public API.
     DMA_WEATHER_API_URL: ${DMA_WEATHER_API_URL-http://open-meteo:8080}
   volumes:
     - ./airflow/dags:/opt/airflow/dags:ro
     - .:/opt/ais
+  # Airflow downloads the DMA archives and the sanctions lists: it needs the Internet.
+  networks: [backend, egress]
 
 services:
   kafka:
     restart: unless-stopped
     image: apache/kafka:3.9.1
     hostname: kafka
-    ports: ["9092:9092"]
+    networks: [backend]
     environment:
       KAFKA_NODE_ID: 1
       KAFKA_PROCESS_ROLES: broker,controller
-      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
-      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      # Clients authenticate (SASL/PLAIN) on an internal network; the controller listener
+      # only answers inside the container.
+      KAFKA_LISTENERS: SASL_PLAINTEXT://:9092,CONTROLLER://localhost:9093
+      KAFKA_ADVERTISED_LISTENERS: SASL_PLAINTEXT://kafka:9092
       KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
-      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
-      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,SASL_PLAINTEXT:SASL_PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: SASL_PLAINTEXT
+      KAFKA_SASL_ENABLED_MECHANISMS: PLAIN
+      KAFKA_SASL_MECHANISM_INTER_BROKER_PROTOCOL: PLAIN
+      KAFKA_LISTENER_NAME_SASL__PLAINTEXT_PLAIN_SASL_JAAS_CONFIG: >-
+        org.apache.kafka.common.security.plain.PlainLoginModule required
+        username="ais" password="${KAFKA_PASSWORD:?set KAFKA_PASSWORD}"
+        user_ais="${KAFKA_PASSWORD:?set KAFKA_PASSWORD}";
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
       KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
       KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
       KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
@@ -65,22 +95,30 @@ services:
       # The fixed cluster id keeps an existing volume valid across recreations.
       KAFKA_LOG_DIRS: /var/lib/kafka/data
       CLUSTER_ID: 5L6g3nShT-eMCtK--X86sw
+      KAFKA_CLIENT_PASSWORD: ${KAFKA_PASSWORD:?set KAFKA_PASSWORD}
+      # The image's start script insists on KAFKA_OPTS once SASL is on (it expects a JAAS file);
+      # the JAAS config is passed inline on the listener above, so any JVM option will do.
+      KAFKA_OPTS: -Djava.security.egd=file:/dev/urandom
       TZ: *timezone
     volumes: ["kafka_data:/var/lib/kafka/data"]
     healthcheck:
-      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 >/dev/null 2>&1"]
+      test: ["CMD-SHELL", "printf 'security.protocol=SASL_PLAINTEXT\nsasl.mechanism=PLAIN\nsasl.jaas.config=org.apache.kafka.common.security.plain.PlainLoginModule required username=\"ais\" password=\"%s\";\n' \"$$KAFKA_CLIENT_PASSWORD\" > /tmp/client.properties && /opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server kafka:9092 --command-config /tmp/client.properties >/dev/null 2>&1"]
       interval: 10s
       timeout: 5s
       retries: 10
 
   kafka-init:
     image: apache/kafka:3.9.1
+    networks: [backend]
     depends_on:
       kafka: {condition: service_healthy}
+    environment:
+      KAFKA_PASSWORD: ${KAFKA_PASSWORD:?set KAFKA_PASSWORD}
     entrypoint: ["/bin/bash", "-lc"]
     command: >-
-      "/opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic ais.positions.v1 --partitions 6 --replication-factor 1 &&
-       /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic ais.positions.dlq.v1 --partitions 3 --replication-factor 1"
+      "printf 'security.protocol=SASL_PLAINTEXT\nsasl.mechanism=PLAIN\nsasl.jaas.config=org.apache.kafka.common.security.plain.PlainLoginModule required username=\"ais\" password=\"%s\";\n' \"$$KAFKA_PASSWORD\" > /tmp/c.properties &&
+       /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --command-config /tmp/c.properties --create --if-not-exists --topic ais.positions.v1 --partitions 6 --replication-factor 1 &&
+       /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --command-config /tmp/c.properties --create --if-not-exists --topic ais.positions.dlq.v1 --partitions 3 --replication-factor 1"
 
   postgres:
     restart: unless-stopped
@@ -88,12 +126,12 @@ services:
     environment:
       POSTGRES_DB: ais
       POSTGRES_USER: ais
-      POSTGRES_PASSWORD: ais
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
       # psql inside this container shows Paris time; app and dbt sessions keep the UTC default.
       PGTZ: *timezone
     # timezone stays UTC explicitly: dbt `cast(... as date)` buckets must not depend on initdb.
     command: ["postgres", "-c", "timezone=UTC", "-c", "log_timezone=${AIS_TIMEZONE:-Europe/Paris}"]
-    ports: ["5432:5432"]
+    networks: [backend]
     volumes:
       - postgres_data:/var/lib/postgresql/data
       - ./infra/postgres/migrations/001_initial.sql:/docker-entrypoint-initdb.d/001_initial.sql:ro
@@ -103,12 +141,32 @@ services:
       timeout: 5s
       retries: 15
 
+  # Least privilege in Postgres, applied at every start (idempotent): read-only role for the
+  # API, owner password kept in step with .env, no CREATE on public. Runs inside the database
+  # container's network namespace, where local connections are trusted.
+  db-roles:
+    image: postgis/postgis:16-3.4
+    network_mode: "service:postgres"
+    depends_on:
+      postgres: {condition: service_healthy}
+    environment:
+      PGHOST: 127.0.0.1
+      PGUSER: ais
+      PGDATABASE: ais
+      AIS_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+      API_PASSWORD: ${API_DB_PASSWORD:?set API_DB_PASSWORD}
+    volumes: ["./infra/postgres/roles.sql:/roles.sql:ro"]
+    command: >-
+      sh -c 'psql -v ON_ERROR_STOP=1 -v ais_password="$$AIS_PASSWORD" -v api_password="$$API_PASSWORD" -f /roles.sql'
+
   redis:
     restart: unless-stopped
     image: redis:7.4-alpine
+    networks: [backend]
     environment:
       TZ: *timezone
-    ports: ["6379:6379"]
+      REDISCLI_AUTH: ${REDIS_PASSWORD:?set REDIS_PASSWORD}
+    command: ["sh", "-c", "exec redis-server --requirepass \"$$REDISCLI_AUTH\" --protected-mode yes --rename-command FLUSHALL '' --rename-command CONFIG ''"]
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -117,13 +175,13 @@ services:
 
   minio:
     restart: unless-stopped
-    image: elestio/minio:latest
+    image: elestio/minio@sha256:25348a257f1ece1b192f25f6cd9854618fa86422ac87b494b5d4e629c556d4bd
+    networks: [backend]
     command: server /data --console-address ":9001"
     environment:
-      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minio}
-      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minio-password-change-me}
-    # Host ports overridable in .env when 9000/9001 are taken (containers always use minio:9000).
-    ports: ["${MINIO_API_PORT:-9000}:9000", "${MINIO_CONSOLE_PORT:-9001}:9001"]
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?set MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD}
+      MINIO_BROWSER_REDIRECT: "false"
     volumes: ["minio_data:/data"]
     healthcheck:
       test: ["CMD", "curl", "-fs", "http://localhost:9000/minio/health/live"]
@@ -131,18 +189,29 @@ services:
       timeout: 5s
       retries: 15
 
-  # Creates the Bronze bucket; the bronze writer does not create buckets itself.
+  # Creates the bucket and one account per writer (least privilege): ais-bronze may only write
+  # the Bronze prefix, ais-pipeline the bucket. The root account is used here and nowhere else.
   minio-init:
-    image: elestio/minio:latest
+    image: elestio/minio@sha256:25348a257f1ece1b192f25f6cd9854618fa86422ac87b494b5d4e629c556d4bd
+    networks: [backend]
     depends_on:
       minio: {condition: service_healthy}
     environment:
-      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minio}
-      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minio-password-change-me}
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?set MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD}
+      PIPELINE_PASSWORD: ${MINIO_PIPELINE_PASSWORD:?set MINIO_PIPELINE_PASSWORD}
+      BRONZE_PASSWORD: ${MINIO_BRONZE_PASSWORD:?set MINIO_BRONZE_PASSWORD}
+    volumes: ["./infra/minio:/policies:ro"]
     entrypoint: ["/bin/sh", "-c"]
     command: >-
       "mc alias set local http://minio:9000 $${MINIO_ROOT_USER} $${MINIO_ROOT_PASSWORD} &&
-       mc mb --ignore-existing local/ais"
+       mc mb --ignore-existing local/ais &&
+       mc admin policy create local ais-pipeline /policies/pipeline.json &&
+       mc admin policy create local ais-bronze /policies/bronze.json &&
+       mc admin user add local ais-pipeline $${PIPELINE_PASSWORD} &&
+       mc admin user add local ais-bronze $${BRONZE_PASSWORD} &&
+       (mc admin policy attach local ais-pipeline --user ais-pipeline || true) &&
+       (mc admin policy attach local ais-bronze --user ais-bronze || true)"
 
   api:
     restart: unless-stopped
@@ -152,10 +221,16 @@ services:
     env_file: [.env]
     environment:
       TZ: *timezone
+      # Read-only role: the API can read serving, analytics and ml, never write.
+      DATABASE_URL: postgresql+asyncpg://ais_api:${API_DB_PASSWORD:?set API_DB_PASSWORD}@postgres:5432/ais
+      REDIS_URL: redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD}@redis:6379/0
+      # Only the web proxy knows it: a request without it went around the proxy.
+      API_INTERNAL_TOKEN: ${WEB_API_TOKEN:?set WEB_API_TOKEN}
     depends_on:
       postgres: {condition: service_healthy}
       redis: {condition: service_healthy}
-    ports: ["8000:8000"]
+      db-roles: {condition: service_completed_successfully}
+    networks: [backend, edge]
 
   ingestion:
     restart: unless-stopped
@@ -164,9 +239,12 @@ services:
       dockerfile: services/ingestion/Dockerfile
     env_file: [.env]
     environment:
+      <<: *kafka-client
       TZ: *timezone
     depends_on:
       kafka-init: {condition: service_completed_successfully}
+    # Reads AISStream on the Internet, publishes to Kafka on the internal network.
+    networks: [backend, egress]
     command: ["python", "-m", "services.ingestion.src.ais_ingestion.main"]
 
   hot-state:
@@ -180,7 +258,11 @@ services:
       postgres: {condition: service_healthy}
       redis: {condition: service_healthy}
     environment:
+      <<: *kafka-client
       TZ: *timezone
+      DATABASE_URL: postgresql+asyncpg://ais:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@postgres:5432/ais
+      REDIS_URL: redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD}@redis:6379/0
+    networks: [backend]
     command: ["python", "-m", "services.stream_processor.src.ais_processor.consumer"]
 
   bronze-writer:
@@ -194,10 +276,12 @@ services:
       STORAGE_BACKEND: minio
       STORAGE_URI: s3://ais/bronze
       S3_ENDPOINT_URL: http://minio:9000
-      AWS_ACCESS_KEY_ID: ${MINIO_ROOT_USER:-minio}
-      AWS_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:-minio-password-change-me}
+      AWS_ACCESS_KEY_ID: ais-bronze
+      AWS_SECRET_ACCESS_KEY: ${MINIO_BRONZE_PASSWORD:?set MINIO_BRONZE_PASSWORD}
       AWS_REGION: us-east-1
+      <<: *kafka-client
       TZ: *timezone
+    networks: [backend]
     depends_on:
       kafka-init: {condition: service_completed_successfully}
       minio-init: {condition: service_completed_successfully}
@@ -208,13 +292,21 @@ services:
     build:
       context: ./apps/web
       dockerfile: Dockerfile
+      # Same origin: the browser talks only to this proxy, which forwards /api and /ws.
       args:
-        VITE_API_URL: http://localhost:8000
-        VITE_WS_URL: ws://localhost:8000/ws/ais
+        VITE_API_URL: ""
+        VITE_WS_URL: ""
     depends_on: [api]
     environment:
       TZ: *timezone
-    ports: ["5173:80"]
+      API_INTERNAL_TOKEN: ${WEB_API_TOKEN:?set WEB_API_TOKEN}
+      # "off" in local development; a realm name in production, with ./secrets/htpasswd.
+      WEB_AUTH_REALM: ${WEB_AUTH_REALM:-AIS}
+    volumes: ["./secrets/htpasswd:/etc/nginx/auth/htpasswd:ro"]
+    networks: [edge]
+    # The only published port of the platform. In production, put TLS in front (load
+    # balancer or reverse proxy) and set WEB_BIND to the interface it uses.
+    ports: ["${WEB_BIND:-127.0.0.1}:5173:8080"]
 
   airflow-db:
     restart: unless-stopped
@@ -222,7 +314,8 @@ services:
     environment:
       POSTGRES_DB: airflow
       POSTGRES_USER: airflow
-      POSTGRES_PASSWORD: airflow
+      POSTGRES_PASSWORD: ${AIRFLOW_DB_PASSWORD:?set AIRFLOW_DB_PASSWORD}
+    networks: [backend]
     volumes: ["airflow_db_data:/var/lib/postgresql/data"]
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U airflow -d airflow"]
@@ -232,6 +325,7 @@ services:
 
   airflow-init:
     <<: *airflow-common
+    networks: [backend]
     depends_on:
       airflow-db: {condition: service_healthy}
     command: ["airflow", "db", "migrate"]
@@ -244,7 +338,7 @@ services:
     # The image entrypoint only execs "bash"/"python" commands; anything else is passed to the
     # airflow CLI, so the script must be launched through bash.
     command: ["bash", "/opt/airflow/api-server.sh"]
-    ports: ["8080:8080"]
+    networks: [backend, admin]
 
   airflow-scheduler:
     restart: unless-stopped
@@ -260,6 +354,7 @@ services:
     depends_on:
       airflow-init: {condition: service_completed_successfully}
     command: ["airflow", "dag-processor"]
+    networks: [backend]
 
   # Tracking + Model Registry of the Gold ML versions (UI on :5000). The daily pipeline does not
   # depend on it: it loads the pinned version from MinIO (docs/runbooks/gold-ml-dma.md).
@@ -272,9 +367,16 @@ services:
       # Server-side jobs (GenAI scorers) are not used: without them, no huey consumers
       # (~8 processes, ~2 GB) next to the server.
       MLFLOW_SERVER_ENABLE_JOB_EXECUTION: "false"
+      # Basic authentication: the admin is created from these at the first start.
+      MLFLOW_AUTH_CONFIG_PATH: /mlflow/basic_auth.ini
+      MLFLOW_ADMIN_PASSWORD: ${MLFLOW_ADMIN_PASSWORD:?set MLFLOW_ADMIN_PASSWORD}
+      MLFLOW_FLASK_SERVER_SECRET_KEY: ${MLFLOW_SECRET_KEY:?set MLFLOW_SECRET_KEY}
+    networks: [backend, admin]
+    entrypoint: ["sh", "-c", "printf '[mlflow]\\ndefault_permission = READ\\ndatabase_uri = sqlite:////mlflow/basic_auth.db\\nadmin_username = admin\\nadmin_password = %s\\nauthorization_function = mlflow.server.auth:authenticate_request_basic_auth\\n' \"$$MLFLOW_ADMIN_PASSWORD\" > /mlflow/basic_auth.ini && exec \"$$@\"", "--"]
     command:
       - mlflow
       - server
+      - --app-name=basic-auth
       - --host=0.0.0.0
       - --port=5000
       # One worker (default 4, ~600 MB each): a single user and the training jobs, and the
@@ -285,7 +387,6 @@ services:
       - --artifacts-destination=/mlflow/artifacts
       # MLflow 3 rejects unknown Host headers: allow the compose name and the host port.
       - --allowed-hosts=mlflow,mlflow:5000,localhost,localhost:5000,127.0.0.1:5000
-    ports: ["5000:5000"]
     volumes: ["mlflow_data:/mlflow"]
 
   # Open-Meteo server for the DMA weather enrichment: answers /v1/archive and /v1/marine like the
@@ -293,6 +394,7 @@ services:
   open-meteo:
     <<: *open-meteo
     restart: unless-stopped
+    networks: [backend]
     environment:
       TZ: *timezone
 
@@ -302,6 +404,7 @@ services:
     <<: *open-meteo
     restart: unless-stopped
     entrypoint: ["bash", "/sync.sh"]
+    networks: [egress]
     environment:
       TZ: *timezone
       OPEN_METEO_BBOX: ${OPEN_METEO_BBOX:-52,1.5,60.5,18.5}
@@ -314,9 +417,9 @@ services:
   prometheus:
     restart: unless-stopped
     image: prom/prometheus:v3.5.0
+    networks: [backend, admin]
     environment:
       TZ: *timezone
-    ports: ["9090:9090"]
     volumes:
       - ./infra/monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
 
@@ -327,9 +430,24 @@ services:
       TZ: *timezone
       # Dashboards default to Paris time instead of the viewer's browser timezone.
       GF_DATE_FORMATS_DEFAULT_TIMEZONE: *timezone
-    ports: ["3000:3000"]
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?set GRAFANA_ADMIN_PASSWORD}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_SECURITY_COOKIE_SECURE: ${GF_COOKIE_SECURE:-false}
+      GF_SECURITY_DISABLE_GRAVATAR: "true"
+    networks: [backend, admin]
     depends_on: [prometheus]
     volumes: ["grafana_data:/var/lib/grafana"]
+
+# edge: the web proxy and the API. backend: data stores and workers, no route to the Internet.
+# egress: only the services that must download (AISStream, DMA, lists, weather files).
+# admin: the operator UIs (Airflow, MLflow, Prometheus, Grafana), published on 127.0.0.1 by the
+# development override; in production reach them through a VPN or an SSH tunnel.
+networks:
+  edge: {}
+  backend: {internal: true}
+  egress: {}
+  admin: {}
 
 volumes:
   kafka_data:

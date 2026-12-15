@@ -117,6 +117,7 @@ async def run() -> None:
         settings.kafka_topic,
         bootstrap_servers=settings.kafka_bootstrap_servers,
         group_id=settings.kafka_group_bronze,
+        **settings.kafka_auth,
         enable_auto_commit=False,
         auto_offset_reset="earliest",
     )

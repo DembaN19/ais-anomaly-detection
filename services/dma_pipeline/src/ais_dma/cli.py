@@ -112,12 +112,25 @@ def _models_command(ctx: pipeline.Context, args: argparse.Namespace) -> int:
     if args.command == "models":
         for model in ("iforest", "sequence"):
             for version in registry.list_versions(ctx.filesystem, ctx.root, zone_id, model):
-                metadata, _ = registry.load(ctx.filesystem, ctx.root, zone_id, model, version)
-                print(model, version, metadata.created_at, f"threshold={metadata.threshold:.4g}")
+                metadata, content = registry.load(ctx.filesystem, ctx.root, zone_id, model, version)
+                sha = metadata.model_sha256 or registry.digest(content)
+                print(model, version, metadata.created_at, f"threshold={metadata.threshold:.4g}",
+                      f"sha256={sha}")  # fmt: skip
         return 0
     zone = load_zone(zone_id)
+    if args.command == "explore":
+        from services.dma_pipeline.src.ais_dma.ml import exploration
+
+        split = getattr(zone, args.period)
+        report = exploration.explore(ctx, zone, split, args.day_step, args.sample_per_day)
+        path = registry.save_report(ctx.filesystem, ctx.root, zone.zone_id, "eda", report)
+        print(json.dumps(report, indent=2, default=str))
+        print(f"report: {path}")
+        return 0
     if args.command == "evaluate-models":
-        report = training.evaluate_models(ctx, zone, args.folds, args.window, args.windows_per_day)
+        report = training.evaluate_models(
+            ctx, zone, args.folds, args.window, args.windows_per_day, clean=not args.raw
+        )
         best = {f: report["candidates"][n]["summary"] for f, n in report["best_per_family"].items()}
         print(json.dumps({"best_per_family": best, "choice": report["choice"]}, indent=2))
         return 0
@@ -135,6 +148,7 @@ def _models_command(ctx: pipeline.Context, args: argparse.Namespace) -> int:
             with_weather=args.weather_input,
             hidden=args.hidden,
             lr=args.lr,
+            noise=args.noise,
         )
     print(json.dumps(metadata.metrics, indent=2, default=str))
     return 0
@@ -187,9 +201,12 @@ def main(argv: list[str] | None = None) -> int:
     train_seq.add_argument("--zone", default=None, help="default: DMA_MODEL_ZONE")
     train_seq.add_argument("--arch", choices=("lstm", "attention"), default="lstm")
     train_seq.add_argument("--window", type=int, default=24)
-    train_seq.add_argument("--epochs", type=int, default=10, help="maximum (early stopping)")
+    train_seq.add_argument("--epochs", type=int, default=30, help="maximum (early stopping)")
     train_seq.add_argument("--hidden", type=int, default=32)
     train_seq.add_argument("--lr", type=float, default=1e-3)
+    train_seq.add_argument(
+        "--noise", type=float, default=0.0, help="denoising: input noise std (scaled units)"
+    )
     train_seq.add_argument(
         "--weather-input",
         action="store_true",
@@ -203,6 +220,12 @@ def main(argv: list[str] | None = None) -> int:
     compare.add_argument("--folds", type=int, default=4)
     compare.add_argument("--window", type=int, default=24)
     compare.add_argument("--windows-per-day", type=int, default=200)
+    compare.add_argument("--raw", action="store_true", help="no cleaning (baseline comparison)")
+    eda = sub.add_parser("explore", help="profile the model inputs before cleaning (EDA report)")
+    eda.add_argument("--zone", default=None, help="default: DMA_MODEL_ZONE")
+    eda.add_argument("--period", choices=["train", "validation", "test"], default="train")
+    eda.add_argument("--day-step", type=int, default=1, help="read one day in N")
+    eda.add_argument("--sample-per-day", type=int, default=2000)
     models = sub.add_parser("models", help="list the stored model versions of a zone")
     models.add_argument("--zone", default=None)
     rescore = sub.add_parser("rescore", help="score days again with the pinned versions")
@@ -243,7 +266,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "daily":
         print(pipeline.daily(ctx, args.date or _yesterday(), ChildProcessDayRunner()))
         return 0
-    if args.command in {"train-iforest", "train-sequence", "models", "evaluate-models"}:
+    if args.command in {"train-iforest", "train-sequence", "models", "evaluate-models", "explore"}:
         return _models_command(ctx, args)
     if args.command == "rescore":
         result = pipeline.rescore(

@@ -1,6 +1,8 @@
 import time
+import zipfile
 from dataclasses import replace
 from datetime import date, timedelta
+from pathlib import Path
 
 import httpx
 import pyarrow.compute as pc
@@ -282,6 +284,7 @@ def test_to_sync_url_swaps_the_async_driver():
 
 def test_settings_from_env(monkeypatch):
     monkeypatch.setenv("DMA_BASE_URL", "http://dma.test/")
+    monkeypatch.setenv("DMA_ALLOW_HTTP", "true")
     monkeypatch.setenv("DMA_START_DATE", "2025-02-01")
     monkeypatch.setenv("DMA_GAP_THRESHOLD_SECONDS", "1800")
     monkeypatch.setenv("DATABASE_URL", "postgresql+asyncpg://u:p@h/db")
@@ -516,3 +519,35 @@ def test_fake_archive_is_identical_whatever_the_time_it_is_built(monkeypatch):
     later = time.time() + 3600
     monkeypatch.setattr(time, "time", lambda: later)
     assert make_zip(START) == first
+
+
+@pytest.mark.parametrize(
+    ("url", "allow", "accepted"),
+    [("https://x/y", None, True), ("http://x/y", None, False), ("http://x/y", "true", True)],
+    ids=["https", "http-refused", "http-allowed-for-tests"],
+)
+def test_the_archive_url_must_be_https_unless_allowed(
+    monkeypatch: pytest.MonkeyPatch, url: str, allow: str | None, accepted: bool
+) -> None:
+    # Given an archive URL and maybe the test escape hatch
+    monkeypatch.setenv("DMA_BASE_URL", url)
+    if allow:
+        monkeypatch.setenv("DMA_ALLOW_HTTP", allow)
+    # When the settings are read
+    # Then clear HTTP is refused: the training data could be altered in transit
+    if accepted:
+        assert DmaSettings.from_env().base_url == url
+    else:
+        with pytest.raises(ValueError, match="https"):
+            DmaSettings.from_env()
+
+
+def test_a_decompression_bomb_is_refused_before_it_is_expanded(tmp_path: Path) -> None:
+    # Given a small ZIP whose member expands to far more than its packed size
+    path = tmp_path / "bomb.zip"
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("aisdk.csv", b"0" * 5_000_000)
+    # When it is checked
+    # Then it is refused on its declared sizes
+    with pytest.raises(source.SourceError, match="decompression bomb"):
+        source._check_zip("http://x/bomb.zip", path)

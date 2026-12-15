@@ -11,10 +11,12 @@ from .analytics import ANOMALIES_SQL, NO_ZONE, build_router, fetch_analytics
 from .config import Settings
 from .gold_ml import build_gold_ml_router
 from .repositories import fetch_active, fetch_detail, fetch_kpis, fetch_track
+from .security import TOO_BIG, check_production, http_guard, websocket_refusal
 from .ws_manager import WebSocketHub
 from .zones import build_zone_router
 
 settings = Settings()
+check_production(settings)
 engine = create_async_engine(
     settings.database_url, pool_pre_ping=True, pool_size=10, max_overflow=20
 )
@@ -35,13 +37,17 @@ async def lifespan(_: FastAPI):
     await engine.dispose()
 
 
-app = FastAPI(title="AIS Horn of Africa API", version="1.0.0", lifespan=lifespan)
+# The interactive docs describe every route: not published in production.
+hidden = {"docs_url": None, "redoc_url": None, "openapi_url": None}
+docs = hidden if settings.is_production else {}
+app = FastAPI(title="AIS Horn of Africa API", version="1.0.0", lifespan=lifespan, **docs)
+app.middleware("http")(http_guard(settings))
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_list,
-    allow_credentials=True,
+    allow_credentials=False,
     allow_methods=["GET", "OPTIONS"],
-    allow_headers=["*"],
+    allow_headers=["Content-Type"],
 )
 app.mount("/metrics", make_asgi_app())
 app.include_router(build_router(get_session, settings.analytics_schema, settings.geo_dir))
@@ -126,10 +132,20 @@ async def anomalies(
 
 
 @app.websocket("/ws/ais")
-async def ais_websocket(websocket: WebSocket):
+async def ais_websocket(websocket: WebSocket) -> None:
+    """Live positions: listen only; refused off-origin, without the proxy token or when full."""
+    refusal = websocket_refusal(settings, websocket, len(hub.clients))
+    if refusal is not None:
+        await websocket.close(code=refusal)
+        return
     await hub.add(websocket)
     try:
         while True:
-            await websocket.receive_text()
+            message = await websocket.receive_text()
+            if len(message) > settings.ws_max_message_bytes:
+                await websocket.close(code=TOO_BIG)
+                break
     except WebSocketDisconnect:
+        pass
+    finally:
         await hub.remove(websocket)

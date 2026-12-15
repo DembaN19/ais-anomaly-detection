@@ -1,6 +1,6 @@
+import { API_URL } from '../endpoints';
 import type { CategoryCounts, DailyScore, FeatureExplanation, KpiDaily, KpiSanctions, MlStatus, VesselCategory, VesselDetail, VesselOrder, VesselProfile } from './types';
 
-const API_URL = import.meta.env.VITE_API_URL ?? 'http://localhost:8000';
 
 /** Raised when the API answers 503: the DMA pipeline has not produced the tables yet. */
 export class GoldMlUnavailable extends Error {}

@@ -1,4 +1,4 @@
-stages: [lint, test, frontend, dbt, image]
+stages: [lint, security, test, frontend, dbt, image]
 
 variables:
   # Caches must live inside the project dir to be saved by GitLab between jobs.
@@ -53,7 +53,8 @@ frontend-build:
     paths: [.cache/npm]
   script:
     - cd apps/web
-    - npm install --prefer-offline --no-audit --no-fund
+    - npm ci --prefer-offline --no-fund
+    - npm test
     - npm run build
 
 dbt-parse:
@@ -71,5 +72,58 @@ docker-build-api:
   image: docker:28
   stage: image
   services: ["docker:28-dind"]
+  variables:
+    TRIVY_VERSION: "0.69.3"
   script:
     - docker build -f services/api/Dockerfile -t ais-api:$CI_COMMIT_SHA .
+    # Fails on a HIGH/CRITICAL CVE that has a fix in the OS packages or the Python wheels.
+    - >-
+      docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy:$TRIVY_VERSION
+      image --exit-code 1 --severity HIGH,CRITICAL --ignore-unfixed --no-progress ais-api:$CI_COMMIT_SHA
+
+# --- Security gates: each fails the pipeline (see docs/security.md) ----------------------
+
+# Secrets committed anywhere in the history of the branch.
+secrets-scan:
+  image: {name: "zricethezav/gitleaks:v8.28.0", entrypoint: [""]}
+  stage: security
+  variables:
+    GIT_DEPTH: 0
+  script:
+    - gitleaks git --redact --no-banner --exit-code 1 .
+
+# Static analysis of the Python code (medium severity and confidence and above).
+python-sast:
+  image: python:3.11-slim
+  stage: security
+  cache: *pip-cache
+  script:
+    - pip install 'bandit==1.8.6'
+    - bandit -r services libs scripts storage airflow -x '*/tests/*' --severity-level medium --confidence-level medium
+
+# Known vulnerabilities in the Python dependencies shipped in the images.
+python-dependencies:
+  image: python:3.11-slim
+  stage: security
+  cache: *pip-cache
+  script:
+    - pip install 'pip-audit==2.9.0'
+    - pip-audit -r requirements.txt --progress-spinner off
+
+# Known vulnerabilities in the frontend dependencies, dev tools included.
+npm-audit:
+  image: node:22-alpine
+  stage: security
+  script:
+    - cd apps/web
+    - npm audit --audit-level=high
+
+# The Compose file must refuse to start without its secrets, and publish only the web proxy.
+compose-policy:
+  image: docker:28
+  stage: security
+  script:
+    - touch .env
+    - if docker compose -f docker-compose.yml config -q 2>err.txt; then echo "secrets have defaults"; exit 1; fi
+    - grep -q "required variable" err.txt
+    - test "$(grep -c 'ports:' docker-compose.yml)" = "1" || (echo "a port other than the web proxy is published" && exit 1)

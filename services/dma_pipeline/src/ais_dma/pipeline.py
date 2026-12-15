@@ -371,12 +371,20 @@ def _features(ctx: Context, day: date) -> dict[str, Any]:
 def _model(ctx: Context, kind: str) -> scoring.LoadedModel | None:
     """The pinned version of a model, loaded and checked once per run."""
     settings = ctx.settings
-    version = settings.iforest_version if kind == "iforest" else settings.sequence_version
+    forest = kind == "iforest"
+    version = settings.iforest_version if forest else settings.sequence_version
     if not version:
         return None
     if (kind, version) not in ctx.models:
-        loader = scoring.load_iforest if kind == "iforest" else scoring.load_sequence
-        ctx.models[(kind, version)] = loader(ctx.filesystem, ctx.root, settings.model_zone, version)
+        loader = scoring.load_iforest if forest else scoring.load_sequence
+        ctx.models[(kind, version)] = loader(
+            ctx.filesystem,
+            ctx.root,
+            settings.model_zone,
+            version,
+            settings.iforest_sha256 if forest else settings.sequence_sha256,
+            settings.require_model_digest,
+        )
     return ctx.models[(kind, version)]
 
 

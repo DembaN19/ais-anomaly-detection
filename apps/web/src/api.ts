@@ -1,7 +1,7 @@
+import { API_URL, wsUrl } from './endpoints';
 import type { KPI, Vessel, ZoneFeature, ZoneSummary } from './domain';
 
-const API_URL = import.meta.env.VITE_API_URL ?? 'http://localhost:8000';
-const WS_URL = import.meta.env.VITE_WS_URL ?? 'ws://localhost:8000/ws/ais';
+const WS_URL = wsUrl();
 
 export async function getActiveVessels(): Promise<Vessel[]> {
   const response = await fetch(`${API_URL}/api/v1/vessels/active?limit=2000`);

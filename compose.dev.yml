@@ -1,0 +1,23 @@
+# Local development only: publishes the operator UIs and the data stores on 127.0.0.1 (never on
+# the network). Enabled by COMPOSE_FILE=docker-compose.yml:compose.dev.yml in .env; a production
+# .env leaves it out, so nothing but the web proxy is published there.
+services:
+  postgres:
+    ports: ["127.0.0.1:5432:5432"]
+    networks: [backend, admin]
+  redis:
+    ports: ["127.0.0.1:6379:6379"]
+    networks: [backend, admin]
+  minio:
+    ports: ["127.0.0.1:${MINIO_API_PORT:-9000}:9000", "127.0.0.1:${MINIO_CONSOLE_PORT:-9001}:9001"]
+    networks: [backend, admin]
+  api:
+    ports: ["127.0.0.1:8000:8000"]
+  airflow-api:
+    ports: ["127.0.0.1:8080:8080"]
+  mlflow:
+    ports: ["127.0.0.1:5000:5000"]
+  prometheus:
+    ports: ["127.0.0.1:9090:9090"]
+  grafana:
+    ports: ["127.0.0.1:3000:3000"]

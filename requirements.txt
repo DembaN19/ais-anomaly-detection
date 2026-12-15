@@ -49,15 +49,13 @@ numpy==2.3.5 ; python_full_version < '3.12'
     # via shapely
 numpy==2.5.4 ; python_full_version >= '3.12'
     # via shapely
-opentelemetry-api==1.45.1
+opentelemetry-api==1.46.1
     # via fastapi
-orjson==3.13.0
-    # via ais-horn-africa-platform
 packaging==24.2
     # via aiokafka
 prometheus-client==0.26.0
     # via ais-horn-africa-platform
-pyarrow==21.0.0
+pyarrow==23.0.1
     # via ais-horn-africa-platform
 pydantic==2.14.1
     # via

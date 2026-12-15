@@ -8,7 +8,7 @@ import json
 import os
 
 user = os.environ.get("AIRFLOW_ADMIN_USERNAME", "admin")
-password = os.environ.get("AIRFLOW_ADMIN_PASSWORD", "admin")
+password = os.environ["AIRFLOW_ADMIN_PASSWORD"]  # required: no default password
 path = os.environ["AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_PASSWORDS_FILE"]
 with open(path, "w", encoding="utf-8") as handle:
     json.dump({user: password}, handle)
