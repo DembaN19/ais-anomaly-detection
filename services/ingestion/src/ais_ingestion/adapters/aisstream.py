@@ -148,11 +148,13 @@ class AISStreamProvider:
         bounding_boxes: list[BoundingBox],
         url: str = "wss://stream.aisstream.io/v0/stream",
         reconnect_max_seconds: float = 60.0,
+        silence_timeout_seconds: float = 600.0,
     ):
         self.api_key = api_key
         self.bounding_boxes = bounding_boxes
         self.url = url
         self.reconnect_max_seconds = reconnect_max_seconds
+        self.silence_timeout_seconds = silence_timeout_seconds
         self._static: dict[int, StaticInfo] = {}
 
     def subscription(self) -> dict[str, Any]:
@@ -171,6 +173,7 @@ class AISStreamProvider:
         """Yield positions forever, reconnecting with exponential backoff.
 
         aisstream has no SLA and no replay: messages missed while disconnected are lost.
+        It can also keep a connection open without sending anything, so a silent one is replaced.
 
         Yields:
             Validated AIS positions.
@@ -182,11 +185,22 @@ class AISStreamProvider:
                     await ws.send(json.dumps(self.subscription()))
                     logger.info("aisstream_connected", boxes=self.bounding_boxes)
                     backoff = 1.0
-                    async for payload in ws:
+                    while True:
+                        try:
+                            payload = await asyncio.wait_for(
+                                ws.recv(), self.silence_timeout_seconds
+                            )
+                        except TimeoutError:
+                            logger.warning(
+                                "aisstream_silent", silence_seconds=self.silence_timeout_seconds
+                            )
+                            break
+                        except websockets.ConnectionClosedOK:
+                            logger.warning("aisstream_closed")
+                            break
                         event = self.handle(payload)
                         if event is not None:
                             yield event
-                logger.warning("aisstream_closed")
             except (OSError, websockets.WebSocketException) as exc:
                 logger.warning("aisstream_disconnected", error=str(exc), retry_in=backoff)
             await asyncio.sleep(backoff)

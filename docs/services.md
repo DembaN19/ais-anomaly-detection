@@ -70,6 +70,8 @@ Code : `services/ingestion/src/ais_ingestion/`.
 
 - dans les logs : `ingestion_started` avec le bon `provider`, puis `aisstream_connected` si la
   source est aisstream. L'ingestion n'écrit pas une ligne de log par message ;
+- `aisstream_silent` si aisstream n'envoie rien pendant `AISSTREAM_SILENCE_TIMEOUT_SECONDS`
+  (600 s par défaut) : la connexion est alors fermée puis rouverte ;
 - dans les métriques : `ais_events_received_total{source="..."}` et `ais_events_published_total`
   qui augmentent, `ais_events_invalid_total` qui reste à 0.
 
@@ -359,8 +361,12 @@ Requêtes utiles : `rate(ais_events_received_total[5m])`, `ais_events_failed_tot
 
 **Rôle** : tableaux de bord sur http://localhost:3000 (`admin` / `GRAFANA_ADMIN_PASSWORD` du
 `.env` ; inscription et accès anonyme désactivés).
-**Aucune datasource ni aucun dashboard n'est provisionné pour l'instant** : il faut ajouter
-Prometheus à la main (URL `http://prometheus:9090`).
+La datasource Prometheus et les alertes sont provisionnées depuis `infra/monitoring/grafana/`.
+**Aucun dashboard n'est provisionné pour l'instant.**
+
+**Alerte** « Aucune position AIS depuis 15 min » (*Alerting > Alert rules*, dossier `AIS`) : elle
+se déclenche aussi quand `ingestion` est arrêté. Aucun envoi (Slack, e-mail) n'est configuré : elle
+n'est visible que dans Grafana.
 
 ---
 

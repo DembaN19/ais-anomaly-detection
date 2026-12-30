@@ -1,9 +1,12 @@
+import asyncio
 import json
 from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
+from websockets.asyncio.server import ServerConnection, serve
 
+from libs.ais_common.schemas import AISPosition
 from services.ingestion.src.ais_ingestion.adapters.aisstream import (
     AISStreamProvider,
     bounding_box_from_geojson,
@@ -210,3 +213,54 @@ def test_class_b_report_has_no_navigational_status() -> None:
     event = _provider().handle(payload)
     assert event is not None
     assert event.navigational_status is None
+
+
+async def _serve(handler, silence_timeout: float) -> tuple[AISPosition, int]:
+    """Stream from a local WebSocket server until the first position."""
+    connections = 0
+
+    async def on_connect(ws: ServerConnection) -> None:
+        nonlocal connections
+        connections += 1
+        await ws.recv()  # subscription
+        await handler(ws, connections)
+        await ws.wait_closed()
+
+    async with serve(on_connect, "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        provider = AISStreamProvider(
+            api_key="test-key",
+            bounding_boxes=[],
+            url=f"ws://127.0.0.1:{port}",
+            reconnect_max_seconds=0.01,
+            silence_timeout_seconds=silence_timeout,
+        )
+        stream = provider.stream()
+        event = await asyncio.wait_for(anext(stream), 10)
+        await stream.aclose()
+    return event, connections
+
+
+async def test_reconnects_when_the_connection_stays_silent() -> None:
+    async def silent_then_active(ws: ServerConnection, connection: int) -> None:
+        if connection > 1:
+            await ws.send(_position())
+
+    event, connections = await _serve(silent_then_active, silence_timeout=0.2)
+
+    assert event.mmsi == 636012345
+    assert connections == 2
+
+
+async def test_static_messages_keep_the_connection_open() -> None:
+    async def static_then_position(ws: ServerConnection, _: int) -> None:
+        for _ in range(5):
+            await ws.send(_static())
+            await asyncio.sleep(0.2)
+        await ws.send(_position())
+
+    # 1 s without any position, but never more than 0.2 s without a message.
+    event, connections = await _serve(static_then_position, silence_timeout=0.7)
+
+    assert event.vessel_name == "EVER GIVEN"
+    assert connections == 1
