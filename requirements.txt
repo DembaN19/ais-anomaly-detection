@@ -55,7 +55,7 @@ packaging==24.2
     # via aiokafka
 prometheus-client==0.26.0
     # via ais-horn-africa-platform
-pyarrow==23.0.1
+pyarrow==26.0.1
     # via ais-horn-africa-platform
 pydantic==2.14.1
     # via

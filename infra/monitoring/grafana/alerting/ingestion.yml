@@ -1,0 +1,36 @@
+apiVersion: 1
+groups:
+  - orgId: 1
+    name: ingestion
+    folder: AIS
+    interval: 1m
+    rules:
+      - uid: ais-no-position
+        title: Aucune position AIS depuis 15 min
+        condition: B
+        # 10 min window + 5 min pending = 15 min of silence, without firing right after a start.
+        for: 5m
+        noDataState: Alerting
+        execErrState: Alerting
+        labels:
+          severity: critical
+        annotations:
+          summary: L'ingestion ne reçoit plus aucune position AIS depuis au moins 15 min.
+          description: "Voir docs/services.md, section ingestion (logs : docker compose logs ingestion)."
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: prometheus
+            model:
+              refId: A
+              instant: true
+              # The counter does not exist before the first message, nor when ingestion is down.
+              expr: sum(increase(ais_events_received_total[10m])) or vector(0)
+          - refId: B
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: {type: lt, params: [1]}

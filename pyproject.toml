@@ -22,7 +22,7 @@ dependencies = [
   "tenacity>=9,<10",
   "shapely>=2.0,<3",
   "httpx>=0.28,<1",
-  "pyarrow>=23.0.1,<24",
+  "pyarrow>=26.0.1,<27",
   "websockets>=15,<16"
 ]
 

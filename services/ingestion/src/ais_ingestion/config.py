@@ -1,6 +1,6 @@
 from typing import Literal
 
-from pydantic import SecretStr
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from libs.ais_common.kafka import auth_kwargs
@@ -21,6 +21,7 @@ class Settings(BaseSettings):
     ais_provider: Literal["fixture", "aisstream"] = "fixture"
     aisstream_api_key: SecretStr | None = None
     aisstream_url: str = "wss://stream.aisstream.io/v0/stream"
+    aisstream_silence_timeout_seconds: float = Field(default=600.0, gt=0)
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 

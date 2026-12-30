@@ -442,7 +442,10 @@ services:
       GF_SECURITY_DISABLE_GRAVATAR: "true"
     networks: [backend, admin]
     depends_on: [prometheus]
-    volumes: ["grafana_data:/var/lib/grafana"]
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./infra/monitoring/grafana/datasources:/etc/grafana/provisioning/datasources:ro
+      - ./infra/monitoring/grafana/alerting:/etc/grafana/provisioning/alerting:ro
 
 # edge: the web proxy and the API. backend: data stores and workers, no route to the Internet.
 # egress: only the services that must download (AISStream, DMA, lists, weather files).

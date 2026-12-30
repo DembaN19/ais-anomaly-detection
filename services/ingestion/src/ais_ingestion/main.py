@@ -39,6 +39,7 @@ def build_provider(settings: Settings) -> AISProvider:
             api_key=settings.aisstream_api_key.get_secret_value(),
             bounding_boxes=[bounding_box_from_geojson(settings.geojson_path)],
             url=settings.aisstream_url,
+            silence_timeout_seconds=settings.aisstream_silence_timeout_seconds,
         )
     return FixtureAISProvider(settings.fixture_vessels, settings.fixture_interval_seconds)
 
