@@ -21,3 +21,4 @@ dbt/ais_analytics/target/
 
 # Generated credentials (scripts/generate_env_secrets.py)
 secrets/
+*.egg-info/

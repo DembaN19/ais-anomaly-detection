@@ -2,7 +2,7 @@
 // Edit this file only; the viewer draws everything from it. Paths are relative to the repo root.
 window.ARCHITECTURE = {
   title: 'AIS — détecteur d\'anomalies',
-  repo: 'https://gitlab.com/utt-group7055140/ais_detecteur_anomalie/-/blob/main/',
+  repo: 'https://github.com/DembaN19/ais-anomaly-detection/blob/main/',
   layers: [
     { id: 'source', label: 'Sources externes' },
     { id: 'ingest', label: 'Collecte' },

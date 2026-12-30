@@ -1,8 +1,82 @@
-# AIS Horn of Africa Platform — Complete Reference Implementation
+# AIS Anomaly Detection
 
-Plateforme data temps réel pour le suivi AIS dans la Corne de l'Afrique.
+**Spotting ships that behave unusually, in real time and across two years of history.**
 
-> **Statut** : référence de développement/POC industrialisable. Le flux local est entièrement démontrable avec le provider `fixture`. Le branchement à un fournisseur AIS réel reste un adaptateur à configurer.
+Ships broadcast their position over AIS. This platform turns those signals into a live map and a ranked list of vessels worth an analyst's attention, each with the reasons behind its score. A high score means *unusual*, never *illegal*: the platform sorts, a human decides.
+
+| 13.4 billion | 699 days | 51.6 million | 367 |
+|---|---|---|---|
+| AIS rows read, 43% of them duplicates | of Danish AIS history processed | vessel-hours prepared for the models | unit tests, run in CI |
+
+![Anomaly detection view: vessels in alert per day](docs/images/gold-ml.png)
+
+## What it does
+
+- **Live path:** AIS messages go through Kafka to PostGIS, then to a web map over WebSocket. Replaying a message does not create a duplicate.
+- **Historical path:** a day-by-day pipeline cleans the raw archives, adds weather and sanctions data, and scores every vessel-hour. It resumes at the right day after a stop.
+- **Two complementary models:** an Isolation Forest judges each hour alone, and an attention network reads the previous 24 hours.
+- **Explained alerts:** top contributing variables per model, and a flag when rough weather explains the manoeuvre.
+
+<details>
+<summary><b>More screenshots</b> (real data, vessel identifiers masked)</summary>
+
+**Why a vessel was flagged**
+
+<img src="docs/images/vessel-explanation.png" width="560" alt="Vessel sheet with the variables behind each model's score">
+
+**Live map**, replaying 98 real vessels received on 22 December 2026
+
+![Live map of the Horn of Africa area](docs/images/live-map.png)
+
+</details>
+
+## Stack
+
+| Area | Tools |
+|---|---|
+| Streaming | Kafka, Python 3.11, Pydantic, Redis |
+| Storage | PostgreSQL/PostGIS, MinIO, Parquet |
+| Transformation and orchestration | dbt, Airflow, PyArrow |
+| Machine learning | Isolation Forest, attention network, SHAP, MLflow |
+| Serving | FastAPI, WebSocket, React, TypeScript, MapLibre |
+| Operations | Docker Compose, Prometheus, Grafana, GitLab CI, gitleaks, Trivy |
+
+## Engineering choices worth a look
+
+- **No cluster needed.** One day of data (19 million rows) is cleaned in 71 seconds with 3.5 GB of memory, using PyArrow instead of Spark.
+- **A better rule beats more alerts.** Rewriting the ship-to-ship transfer rule cut candidates from 14,341 to 524 on the day measured.
+- **Reproducible without keeping the raw files.** A manifest stores the address and SHA-256 of each archive, so any day can be downloaded again and checked.
+- **Failure taken seriously.** The live source once went silent with its connection still open. The service now reconnects after 10 minutes of silence, and Grafana raises an alert.
+- **Decisions are written down:** see the [architecture decision records](docs/adr) (in French).
+
+## Model results, and their limits
+
+No real anomaly is labelled, so the models were compared on injected anomalies, over 4 time-ordered folds and 52 configurations.
+
+| Model | Average precision | Alert stability on degraded data (Jaccard) |
+|---|---|---|
+| Isolation Forest | 0.507 | 0.91 |
+| LSTM | 0.599 | 0.58 |
+| LSTM + weather | 0.583 | 0.54 |
+| **Attention** | **0.683** | **0.91** |
+
+- These figures predate the fix of a bias in the test bench, and the comparison has yet to be rerun.
+- Detecting injected anomalies does not prove that unknown behaviours are caught in the field.
+- The models learned on Danish waters and do not transfer as is to the Horn of Africa, the area shown on the live map.
+- A gap in the signal can come from receiver coverage rather than from the ship.
+
+## Authors
+
+Built by **Demba Ndiaye** ([@DembaN19](https://github.com/DembaN19)) and **Pierre Guillou** as the capstone project of the Big Data Engineer specialised master's at UTT (Université de technologie de Troyes), October to December 2026.
+Slides, in French: [PDF](docs/soutenance/soutenance-ais.pdf) · [PowerPoint](docs/soutenance/soutenance-ais.pptx).
+
+Data: contains data from the Danish Maritime Authority that is used in accordance with the conditions for the use of Danish public data. Weather: Open-Meteo, CC BY 4.0. Live AIS: aisstream.io. Academic, non-commercial use.
+
+> **En français :** plateforme data temps réel et historique qui repère les navires au comportement inhabituel à partir des signaux AIS, et explique chaque alerte. Le guide technique ci-dessous est en français.
+
+---
+
+# Guide technique
 
 ## Architecture
 
@@ -271,7 +345,7 @@ En production : TLS Kafka/Postgres/Redis, authentification API, JWT/OIDC, secret
 
 ## Limites connues
 
-- `fixture` est utilisé pour la démonstration sans provider AIS réel ;
+- sans clé aisstream.io, le provider `fixture` génère des positions de démonstration ;
 - le polygone fourni est une géométrie de cadrage et doit être remplacé par la frontière métier validée ;
 - le service `bronze-writer` écrit de l'append-only : les doublons éventuels après crash sont dédupliqués dans Silver par `event_id` ;
-- la prédiction ETA et les modèles ML sont scaffoldés mais ne doivent pas être considérés comme validés sans données et évaluation métier.
+- les modèles ML n'ont pas été évalués sur des anomalies réelles étiquetées (voir plus haut).
